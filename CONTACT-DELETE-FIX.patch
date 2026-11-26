@@ -1,0 +1,1359 @@
+--- /dev/null
++++ b/CONTACT-DELETE-FIX-RU.md
+@@ -0,0 +1,44 @@
++# PMLMRIM — исправление удаления контактов
++
++База: `PMLMRIM_MULTICHAT_AUTH_SOURCE.zip`. Ветки x64 и Windows XP x86 (0.96.7 / 0.96.8).
++
++## Причина
++
++Ранее отсутствовал `CMrimProto::OnContactDeleted`, а пакет `MRIM_CS_MODIFY_CONTACT` не реализован. Локальное удаление в Miranda не меняло серверный roster. Кроме того, импорт `CONTACT_LIST2` мог восстанавливать запись с флагом удаления; `USER_STATUS` тоже вызывает `EnsureContact`.
++
++## Изменения
++
++- Добавлены `MODIFY_CONTACT (0x101B)` и `MODIFY_CONTACT_ACK (0x101C)`. Сетевой запрос использует ID контакта, его адрес, группу, имя, телефоны и флаг `CONTACT_FLAG_REMOVED = 1`. Остальные флаги сохраняются. Группы и конференции не удаляются этой логикой.
++- ID контакт-листа — позиция записи в исходном пакете + 20, включая пропущенные записи. Для новых контактов ID берётся из `ADD_CONTACT_ACK`, по sequence. ID не переносится между подключениями.
++- Обычное удаление постоянного контакта через Miranda, включая flags=0, инициирует серверное удаление; `CDF_FROM_SERVER` не отражается обратно. Автоматическое удаление временных контактов вне roster не отправляется серверу.
++- До отправки намерение удаления сохраняется в настройке аккаунта `PendingRosterDeletes/<host>:<port>/<login>`. Если соединения нет, операция откладывается до следующего полного списка. Ошибка отправки, отказ или потеря ACK не уничтожают очередь; повтор производится на основании свежего roster, а не старого ID. Если в полном списке контакт уже отсутствует или помечен удалённым, запрос не требуется. Успешный ACK снимает запрос с очереди.
++- Удалённые строки списка и уведомления присутствия для ожидающих удаления / подтверждённых удалений текущего сеанса не создают контакт заново. Новые сообщения и запросы авторизации не блокируются. Повторное явное добавление снимает отложенное удаление, но если запрос удаления уже отправлен, нужно дождаться ACK или переподключиться.
++- Отдельные реализации X-status, аватаров, передачи файлов и конференций не переписывались; PMLICQ не изменён. Нет массового удаления локальных контактов или их истории при импортировании списка.
++
++## Проверки
++
++В каждой из четырёх веток собраны и выполнены на Linux автономные C++17 тесты `tests/roster_delete_test.cpp` и ранее существующий `tests/chat_codec_test.cpp` (8/8 запусков). Проверены поля пакета удаления, индексы с пропущенными строками, legacy roster, флаги, Unicode, ACK и ошибки формата. Это тесты кодека, а не Windows DLL / реальной сети. Сборка MSVC/Windows SDK и проверка на сервере не проводились. Совместимость фактических ID legacy-сервера и сохранение изменения его базой необходимо подтвердить на сервере.
++
++Команды из каталога `protocols/PMLMRIM`:
++
++```sh
++g++ -std=c++17 -I src tests/roster_delete_test.cpp src/mrim_session.cpp src/mrim_wire.cpp -o roster_delete_test
++./roster_delete_test
++g++ -std=c++17 -I src tests/chat_codec_test.cpp src/mrim_session.cpp src/mrim_wire.cpp -o chat_codec_test
++./chat_codec_test
++```
++
++## Проверка в Miranda
++
++1. Сделать резервную копию профиля. Собрать соответствующую ветку и заменить DLL при закрытой Miranda.
++2. Войти в MRIM, дождаться загрузки списка, удалить тестовый контакт. В Netlib-логе искать `MRIM DELETE sent` и `MRIM DELETE ack ... status=0`.
++3. Переподключиться и проверить, что контакт не вернулся. Повторить при отключённом аккаунте, затем подключиться. Проверить удаление только что добавленного контакта и обычное повторное добавление.
++4. Если ACK отсутствует / статус ненулевой, проверить поддержку `0x101B` сервером и корректность его серверного индекса. Модуль не может гарантировать изменение серверной БД при отказе сервера.
++
++Ссылки для проверки формата:
++- https://github.com/mrimsu/mrim-docs/blob/main/contacts.md
++- https://github.com/zinid/mrim/blob/master/src/protocol.py
++- https://www.javatips.net/api/jimm-multi-master/networking/src/protocol/mrim/MrimConnection.java
++- https://github.com/miranda-ng/miranda-ng/blob/v0.96.7/include/m_protoint.h
++
++`CONTACT-DELETE-FIX.patch` — изменения относительно предыдущего архива MultiChat/Auth; применять из корня PMLMRIM-main (`patch -p1 < CONTACT-DELETE-FIX.patch`).
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -237,6 +237,7 @@
+    const std::string flags=token(),group=token(),address=token();
+    if(address.empty()||address.find('@')==std::string::npos)continue;
+    RosterContact c;
++   c.id=20u+static_cast<uint32_t>(rec);
+    c.email=mrimTextToUtf8(address);
+    try{c.flags=static_cast<uint32_t>(std::stoul(flags,nullptr,16));
+        c.group=static_cast<uint32_t>(std::stoul(group,nullptr,16));}
+@@ -273,7 +274,7 @@
+     if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+@@ -295,8 +296,10 @@
+   groupNames.push_back(std::move(groupName));
+  }
+  std::vector<RosterContact> contacts;
++ uint32_t row=0;
+  while(i<p.body.size()){
+-  const size_t before=i; RosterContact c;readFields(contactMask,&c);
++  if(row>=100000)throw std::runtime_error("MRIM roster too large");
++  const size_t before=i; RosterContact c;c.id=20u+row++;readFields(contactMask,&c);
+   if(i==before)throw std::runtime_error("zero-length MRIM roster record");
+   // Keep every valid address, including contacts with server-side flags.
+   // Hiding or filtering them is a UI policy, not a wire parser decision.
+@@ -307,6 +310,21 @@
+   if(contacts.size()>100000)throw std::runtime_error("MRIM roster too large");
+  }
+  return contacts;
++}
++Bytes makeRemoveContact(uint32_t seq,const RosterContact& c,uint16_t minor){
++ if(c.id<20||c.id==0xffffffffu||c.email.empty()||(c.flags&2u))throw std::runtime_error("invalid MRIM contact for removal");
++ Packet p;p.sequence=seq;p.command=MODIFY_CONTACT;p.minor=minor;
++ put32(p.body,c.id);put32(p.body,c.flags|CONTACT_FLAG_REMOVED);put32(p.body,c.group);
++ putString(p.body,utf8ToMrimText(c.email));
++ const auto name=c.nickname.empty()?c.email:c.nickname;
++ putString(p.body,(minor>=20&&(c.flags&0x200u))?utf8ToUtf16le(name):utf8ToMrimText(name));
++ putString(p.body,c.phones);return encode(p);
++}
++ContactAck parseContactAck(const Packet& p){
++ if(p.command!=ADD_CONTACT_ACK&&p.command!=MODIFY_CONTACT_ACK)throw std::runtime_error("not a contact ACK");
++ size_t i=0;ContactAck a;a.status=u32(p.body,i);
++ if(p.command==ADD_CONTACT_ACK&&p.body.size()-i>=4)a.id=u32(p.body,i);
++ return a;
+ }
+ Bytes makeAddContact(uint32_t seq,const std::string& email){
+  Packet p;p.sequence=seq;p.command=ADD_CONTACT;
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.h
+@@ -3,9 +3,13 @@
+ #include <string>
+ #include <map>
+ namespace pmlmrim {
+-struct RosterContact { std::string email, nickname, groupName; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
++constexpr uint32_t CONTACT_FLAG_REMOVED=1u;
++struct RosterContact { std::string email, nickname, groupName, phones; uint32_t id=0; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
+ std::vector<RosterContact> parseRoster(const Packet&);
+ Bytes makeAddContact(uint32_t seq, const std::string& email);
++Bytes makeRemoveContact(uint32_t seq,const RosterContact&,uint16_t minor=15);
++struct ContactAck { uint32_t status=0,id=0xffffffffu; };
++ContactAck parseContactAck(const Packet&);
+ Bytes makeAuthorizationGrant(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationRequest(uint32_t seq, const std::string& email, const std::string& reason);
+ struct HelloAck { uint32_t pingSeconds=0; };
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
+@@ -8,7 +8,7 @@
+ using Bytes = std::vector<uint8_t>;
+ constexpr uint32_t MAGIC = 0xDEADBEEF;
+ constexpr size_t HEADER_SIZE = 44;
+-enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022, CHANGE_USER_BLOG_STATUS=0x1064, USER_BLOG_STATUS=0x1063 };
++enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, MODIFY_CONTACT=0x101B, MODIFY_CONTACT_ACK=0x101C, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022, CHANGE_USER_BLOG_STATUS=0x1064, USER_BLOG_STATUS=0x1063 };
+ enum Status : uint32_t { OFFLINE=0, ONLINE=1, AWAY=2, INVISIBLE=0x80000001u };
+ struct Packet { uint16_t major=1, minor=15; uint32_t sequence=0, command=0; Bytes body; };
+ void put16(Bytes&, uint16_t);
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.cpp
+@@ -681,7 +681,133 @@
+  MrimContactDiag("Ensure EXIT OK",(unsigned)c);
+  return c;
+ }
+-MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;auto c=EnsureContact(email);if(c&&!(flags&PALF_TEMPORARY)){Contact::PutOnList(c);Contact::Hide(c,false);if(m_online)SendPacket(pmlmrim::makeAddContact(++m_seq,email.c_str()));}return c;}
++
++// Server indices are valid only for the current roster/session. The durable
++// queue stores addresses, never indices, so a reconnect cannot delete a wrong row.
++static std::string RosterKey(std::string email){
++ for(char& ch:email)if(ch>='A'&&ch<='Z')ch=char(ch-'A'+'a');
++ return email;
++}
++std::string CMrimProto::DeleteQueueKey(){
++ const std::string login=RosterKey(getMStringA("Email").c_str());
++ if(login.empty()||login.find_first_of("\r\n")!=std::string::npos)return {};
++ T2Utf host(m_server);const int port=m_port;
++ const std::string key="PendingRosterDeletes/"+RosterKey(host.get())+":"+std::to_string(port)+"/"+login;
++ if(key.size()>250)return {};
++ return key;
++}
++std::set<std::string> CMrimProto::ReadDeleteQueue(const std::string& key){
++ std::set<std::string> result;if(key.empty())return result;
++ const std::string data=getMStringA(key.c_str()).c_str();
++ size_t at=0;while(at<data.size()){
++  const size_t end=data.find('\n',at);const auto email=data.substr(at,end==std::string::npos?end:end-at);
++  if(!email.empty())result.insert(email);
++  if(end==std::string::npos)break;at=end+1;
++ }
++ return result;
++}
++bool CMrimProto::WriteDeleteQueue(const std::string& key,const std::set<std::string>& queue){
++ if(key.empty())return false;
++ std::string data;for(const auto& email:queue){data+=email;data+='\n';}
++ // Write even the empty queue so the return code also reports storage errors.
++ return db_set_s(0,m_szModuleName,key.c_str(),data.c_str())==0;
++}
++void CMrimProto::ResetRosterTracking(const std::string& key){
++ mir_cslock lock(m_csRoster);m_rosterQueueKey=key;m_rosterReady=false;
++ m_serverRoster.clear();m_rosterAdds.clear();m_rosterDeletes.clear();m_deletedThisSession.clear();m_removedOnServer.clear();
++}
++// Called with m_csRoster held. Do not retry a rejected request on a timer:
++// its ID may have changed. The next complete roster supplies fresh IDs.
++void CMrimProto::SendQueuedDelete(const std::string& email){
++ if(!m_rosterReady||m_stop||m_rosterQueueKey.empty())return;
++ for(const auto& item:m_rosterDeletes)if(item.second==email)return;
++ auto it=m_serverRoster.find(email);if(it==m_serverRoster.end())return;
++ const uint32_t seq=++m_seq;
++ try{
++  const auto packet=pmlmrim::makeRemoveContact(seq,it->second,m_chatEnabled?20:15);
++  m_rosterDeletes[seq]=email;
++  if(SendPacket(packet)){debugLogA("MRIM DELETE sent seq=%u id=%u",seq,it->second.id);return;}
++ }catch(const std::exception& e){debugLogA("MRIM DELETE cannot encode: %s",e.what());}
++ m_rosterDeletes.erase(seq);debugLogA("MRIM DELETE send failed; queued for reconnect");
++}
++bool CMrimProto::OnContactDeleted(MCONTACT c,uint32_t flags){
++ // Do not echo a server-originated deletion, and leave conference handling alone.
++ if((flags&CDF_FROM_SERVER)||getByte(c,"ChatRoom",0))return true;
++ auto address=getMStringA(c,"Email");if(address.IsEmpty())address=getMStringA(c,"e-mail");
++ const auto email=RosterKey(address.c_str());
++ if(email.empty()||email.find('@')==std::string::npos||email.find_first_of("\r\n")!=std::string::npos||pmlmrim::isChatAddress(email))return true;
++ mir_cslock lock(m_csRoster);
++ const auto key=DeleteQueueKey();if(key.empty()){debugLogA("MRIM DELETE: account identity unavailable");return false;}
++ // The standard local delete (flags=0) must also remove permanent MRIM buddies.
++ // Ignore automatic cleanup of temporary, non-roster contacts.
++ if(!(flags&CDF_DEL_CONTACT)&&!Contact::OnList(c)&&m_serverRoster.count(email)==0)return true;
++ if(m_deletedThisSession.count(email)||m_removedOnServer.count(email))return true;
++ auto queue=ReadDeleteQueue(key);queue.insert(email);
++ if(!WriteDeleteQueue(key,queue)){debugLogA("MRIM DELETE could not persist queue");return false;}
++ if(key==m_rosterQueueKey)SendQueuedDelete(email);
++ return true;
++}
++void CMrimProto::TrackRoster(const std::vector<pmlmrim::RosterContact>& contacts){
++ mir_cslock lock(m_csRoster);
++ m_serverRoster.clear();m_removedOnServer.clear();
++ for(const auto& entry:contacts){
++  const auto email=RosterKey(entry.email);
++  if(entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)m_removedOnServer.insert(email);
++  else m_serverRoster[email]=entry;
++ }
++ // A live row wins over an older removed row for the same address.
++ for(const auto& item:m_serverRoster)m_removedOnServer.erase(item.first);
++ m_rosterReady=true;
++ if(m_rosterQueueKey.empty())return;
++ auto queue=ReadDeleteQueue(m_rosterQueueKey);auto updated=queue;
++ for(const auto& email:queue){
++  if(m_serverRoster.count(email)){SendQueuedDelete(email);continue;}
++  bool outstanding=false;
++  for(const auto& add:m_rosterAdds)if(add.second==email)outstanding=true;
++  for(const auto& del:m_rosterDeletes)if(del.second==email)outstanding=true;
++  if(!outstanding){updated.erase(email);m_deletedThisSession.insert(email);}
++ }
++ if(updated!=queue)WriteDeleteQueue(m_rosterQueueKey,updated);
++}
++bool CMrimProto::SuppressRosterContact(const std::string& address){
++ mir_cslock lock(m_csRoster);const auto email=RosterKey(address);
++ return m_removedOnServer.count(email)||m_deletedThisSession.count(email)||ReadDeleteQueue(m_rosterQueueKey).count(email);
++}
++void CMrimProto::HandleRosterAddAck(const pmlmrim::Packet& p){
++ mir_cslock lock(m_csRoster);auto it=m_rosterAdds.find(p.sequence);if(it==m_rosterAdds.end())return;
++ const auto ack=pmlmrim::parseContactAck(p);
++ const auto email=it->second;m_rosterAdds.erase(it);
++ if(ack.status==0&&ack.id>=20&&ack.id!=0xffffffffu){
++  pmlmrim::RosterContact entry;entry.email=email;entry.nickname=email;entry.id=ack.id;
++  m_serverRoster[email]=entry;m_removedOnServer.erase(email);
++  if(ReadDeleteQueue(m_rosterQueueKey).count(email))SendQueuedDelete(email);
++ }
++ debugLogA("MRIM ADD ack seq=%u status=%u id=%u",p.sequence,ack.status,ack.id);
++}
++void CMrimProto::HandleRosterDeleteAck(const pmlmrim::Packet& p){
++ mir_cslock lock(m_csRoster);auto it=m_rosterDeletes.find(p.sequence);if(it==m_rosterDeletes.end())return;
++ const auto ack=pmlmrim::parseContactAck(p);const auto email=it->second;m_rosterDeletes.erase(it);
++ if(ack.status==0){
++  m_serverRoster.erase(email);m_deletedThisSession.insert(email);
++  auto queue=ReadDeleteQueue(m_rosterQueueKey);queue.erase(email);WriteDeleteQueue(m_rosterQueueKey,queue);
++ }else debugLogA("MRIM DELETE rejected; will retry using next roster");
++ debugLogA("MRIM DELETE ack seq=%u status=%u",p.sequence,ack.status);
++}
++MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){
++ if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;
++ if(flags&PALF_TEMPORARY)return EnsureContact(email);
++ const auto address=RosterKey(email.c_str());
++ mir_cslock lock(m_csRoster);
++ for(const auto& del:m_rosterDeletes)if(del.second==address){debugLogA("MRIM ADD: removal awaiting ACK; retry after reconnect or ACK");return 0;}
++ const auto key=DeleteQueueKey();auto queue=ReadDeleteQueue(key);
++ if(queue.erase(address)&&!WriteDeleteQueue(key,queue))return 0;
++ m_deletedThisSession.erase(address);m_removedOnServer.erase(address);
++ auto c=EnsureContact(email);if(c){Contact::PutOnList(c);Contact::Hide(c,false);
++  if(m_online&&!m_stop){const auto seq=++m_seq;m_rosterAdds[seq]=address;
++   if(!SendPacket(pmlmrim::makeAddContact(seq,email.c_str())))m_rosterAdds.erase(seq);
++  }
++ }return c;
++}
+ bool CMrimProto::SendPacket(const pmlmrim::Bytes& data){mir_cslock l(m_csSend);if(!m_hConn)return false;size_t pos=0;while(pos<data.size()){int n=Netlib_Send(m_hConn,(const char*)data.data()+pos,(int)(data.size()-pos),0);if(n<=0)return false;pos+=n;}return true;}
+ int CMrimProto::SetStatus(int s){int old=m_iStatus;m_iDesiredStatus=s;if(s==ID_STATUS_OFFLINE){Shutdown();m_iStatus=ID_STATUS_OFFLINE;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
+  if(m_online){m_iStatus=s;const CMStringA requestedUri = getMStringA("XStatusRequestedUri");
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.h
+@@ -82,6 +82,21 @@
+  void __cdecl ProfileRequestThread(void*);
+  bool SendPacket(const pmlmrim::Bytes&);
+  void HandlePacket(const pmlmrim::Packet&);
++ mir_cs m_csRoster;
++ bool m_rosterReady=false;
++ std::string m_rosterQueueKey;
++ std::map<std::string,pmlmrim::RosterContact> m_serverRoster;
++ std::map<uint32_t,std::string> m_rosterAdds,m_rosterDeletes;
++ std::set<std::string> m_deletedThisSession,m_removedOnServer;
++ std::string DeleteQueueKey();
++ std::set<std::string> ReadDeleteQueue(const std::string&);
++ bool WriteDeleteQueue(const std::string&,const std::set<std::string>&);
++ void ResetRosterTracking(const std::string& = {});
++ void TrackRoster(const std::vector<pmlmrim::RosterContact>&);
++ bool SuppressRosterContact(const std::string&);
++ void SendQueuedDelete(const std::string&);
++ void HandleRosterAddAck(const pmlmrim::Packet&);
++ void HandleRosterDeleteAck(const pmlmrim::Packet&);
+  MCONTACT FindContact(const char*);
+  MCONTACT EnsureContact(const char*);
+  int ToMirandaStatus(uint32_t);
+@@ -95,6 +110,7 @@
+  CMOption<wchar_t*> m_avatarServer;
+  CMOption<int> m_avatarPort;
+  MCONTACT AddToList(int,PROTOSEARCHRESULT*) override;
++ bool OnContactDeleted(MCONTACT,uint32_t flags) override;
+  HANDLE SearchBasic(const wchar_t*) override;
+  HANDLE SearchByEmail(const wchar_t*) override;
+  INT_PTR GetCaps(int,MCONTACT = 0) override;
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/server.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/server.cpp
+@@ -67,7 +67,7 @@
+   if(c) setWString(c,"LastMicroblog",entry.text.c_str());
+   return;
+  }
+- if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
++ if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");ResetRosterTracking(DeleteQueueKey());auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
+  const auto title=getMStringA("XStatusRequestedTitle");
+  const auto message=getMStringA("XStatusRequestedMessage");
+  const bool extended = !uri.IsEmpty() && MrimIsSupportedXStatus(uri.c_str());
+@@ -80,7 +80,9 @@
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+   MrimX86Trace("ROSTER parse BEFORE",p.command);auto contacts=pmlmrim::parseRoster(p);MrimX86Trace("ROSTER parsed",(unsigned)contacts.size());unsigned count=0;debugLogA("MRIM roster: parsed=%u body=%u command=0x%04X",(unsigned)contacts.size(),(unsigned)p.body.size(),p.command);
++  TrackRoster(contacts);
+   for(const auto& entry:contacts){
++   if((entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)||SuppressRosterContact(entry.email))continue;
+    if(m_chatEnabled && pmlmrim::isChatAddress(entry.email)){if(!(entry.flags&1u))EnsureChat(entry.email,entry.nickname);continue;}
+    MrimX86Trace("EnsureContact BEFORE");
+    MCONTACT c=EnsureContact(entry.email.c_str());
+@@ -254,7 +256,9 @@
+   ProtoBroadcastAsync(c,ACKTYPE_GETINFO,ACKRESULT_SUCCESS,(HANDLE)1,0);
+   return;
+  }
++ if(p.command==pmlmrim::MODIFY_CONTACT_ACK){HandleRosterDeleteAck(p);return;}
+  if(p.command==pmlmrim::ADD_CONTACT_ACK){
++  HandleRosterAddAck(p);
+   std::string title,join;{mir_cslock l(m_csPending);auto it=m_chatCreates.find(p.sequence);if(it!=m_chatCreates.end()){title=it->second;m_chatCreates.erase(it);}auto j=m_chatJoins.find(p.sequence);if(j!=m_chatJoins.end()){join=j->second;m_chatJoins.erase(j);}}
+   if(!join.empty()&&p.body.size()>=8&&p.body[0]==0&&p.body[1]==0&&p.body[2]==0&&p.body[3]==0){EnsureChat(join);}
+   if(!title.empty()){auto room=pmlmrim::parseChatAddAck(p);if(!room.empty())EnsureChat(room,title);else debugLogA("MRIM conference creation rejected seq=%u",p.sequence);}
+@@ -262,6 +266,7 @@
+  if(p.command==pmlmrim::USER_STATUS){
+   const auto s=pmlmrim::parseStatusUpdate(p);
+   if(m_chatEnabled && pmlmrim::isChatAddress(s.email))return;
++  if(SuppressRosterContact(s.email))return;
+   auto c=EnsureContact(s.email.c_str());
+   if(c){
+    const WORD oldIconStatus = getWord(c,"Status",ID_STATUS_OFFLINE);
+@@ -411,6 +416,7 @@
+  }
+ }
+ void CMrimProto::ServerThread(void*){
++ ResetRosterTracking();
+  m_chatEnabled=getByte("EnableConferences",0)!=0;
+  T2Utf host(m_server);int port=m_port;if(port<1||port>65535)port=2041;
+  // Native MRIM port is normally 2041; port 2042 is a text redirector,
+@@ -495,6 +501,7 @@
+   for (HANDLE handle : interrupted)
+    ProtoBroadcastAck(0,ACKTYPE_SEARCH,ACKRESULT_FAILED,handle,0);
+  }
++ ResetRosterTracking();
+  m_online=false;Chat_Control(m_szModuleName,SESSION_OFFLINE);int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
+  for (auto &c : AccContacts()) { if(getByte(c,"ChatRoom",0))continue;setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
+  if(old!=ID_STATUS_OFFLINE)ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);
+--- /dev/null
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/tests/roster_delete_test.cpp
+@@ -0,0 +1,21 @@
++#include "mrim_session.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static void row(Bytes& body,uint32_t flags,const std::string& email,const std::string& nick,const std::string& phone){
++ put32(body,flags);put32(body,3);putString(body,email);putString(body,nick);put32(body,1);put32(body,0);putString(body,phone);
++}
++int main(){
++ Packet roster;roster.command=CONTACT_LIST2;put32(roster.body,0);put32(roster.body,1);putString(roster.body,"us");putString(roster.body,"uussuus");put32(roster.body,2);putString(roster.body,"General");
++ row(roster.body,0,"one@example.org","One","");row(roster.body,0,"phone","Phone","123");row(roster.body,1,"gone@example.org","Gone","");row(roster.body,8,"last@example.org","Last","555");
++ auto contacts=parseRoster(roster);assert(contacts.size()==3);assert(contacts[0].id==20&&contacts[1].id==22&&contacts[2].id==23);assert(contacts[1].flags&CONTACT_FLAG_REMOVED);assert(contacts[2].phones=="555"&&contacts[2].group==3);
++ Packet got;auto raw=makeRemoveContact(91,contacts[2]);assert(decodeOne(raw,got)&&raw.empty());assert(got.command==0x101b&&got.sequence==91&&got.minor==15);
++ Bytes expected;put32(expected,23);put32(expected,9);put32(expected,3);putString(expected,"last@example.org");putString(expected,"Last");putString(expected,"555");assert(got.body==expected);
++ auto unicode=contacts[2];unicode.flags=0x200;unicode.nickname=u8"Тест";raw=makeRemoveContact(92,unicode,20);assert(decodeOne(raw,got)&&got.minor==20);expected.clear();put32(expected,23);put32(expected,0x201);put32(expected,3);putString(expected,"last@example.org");putString(expected,std::string("\x22\x04\x35\x04\x41\x04\x42\x04",8));putString(expected,"555");assert(got.body==expected);
++ bool bad=false;try{auto c=contacts[2];c.id=0;makeRemoveContact(1,c);}catch(const std::exception&){bad=true;}assert(bad);
++ Packet ack;ack.command=ADD_CONTACT_ACK;put32(ack.body,0);put32(ack.body,44);auto a=parseContactAck(ack);assert(a.status==0&&a.id==44);ack.body.resize(4);assert(parseContactAck(ack).id==0xffffffffu);ack.command=MODIFY_CONTACT_ACK;assert(parseContactAck(ack).status==0);ack.body[0]=4;assert(parseContactAck(ack).status==4);ack.body.resize(3);bad=false;try{parseContactAck(ack);}catch(const std::exception&){bad=true;}assert(bad);
++ Packet old;old.command=CONTACT_LIST_ACK;put32(old.body,0);put32(old.body,0xA00+3*0x100);old.body.resize(8+0xA00,0);
++ for(auto s:{std::string("00000000 00000000 one@example.org 03One"),std::string("invalid"),std::string("00000000 00000001 last@example.org 04Last")}){s.resize(0x100,' ');old.body.insert(old.body.end(),s.begin(),s.end());}
++ contacts=parseRoster(old);assert(contacts.size()==2&&contacts[0].id==20&&contacts[1].id==22&&contacts[1].group==1);
++ std::cout<<"Roster delete codec: passed\n";
++}
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -237,6 +237,7 @@
+    const std::string flags=token(),group=token(),address=token();
+    if(address.empty()||address.find('@')==std::string::npos)continue;
+    RosterContact c;
++   c.id=20u+static_cast<uint32_t>(rec);
+    c.email=mrimTextToUtf8(address);
+    try{c.flags=static_cast<uint32_t>(std::stoul(flags,nullptr,16));
+        c.group=static_cast<uint32_t>(std::stoul(group,nullptr,16));}
+@@ -273,7 +274,7 @@
+     if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+@@ -295,8 +296,10 @@
+   groupNames.push_back(std::move(groupName));
+  }
+  std::vector<RosterContact> contacts;
++ uint32_t row=0;
+  while(i<p.body.size()){
+-  const size_t before=i; RosterContact c;readFields(contactMask,&c);
++  if(row>=100000)throw std::runtime_error("MRIM roster too large");
++  const size_t before=i; RosterContact c;c.id=20u+row++;readFields(contactMask,&c);
+   if(i==before)throw std::runtime_error("zero-length MRIM roster record");
+   // Keep every valid address, including contacts with server-side flags.
+   // Hiding or filtering them is a UI policy, not a wire parser decision.
+@@ -307,6 +310,21 @@
+   if(contacts.size()>100000)throw std::runtime_error("MRIM roster too large");
+  }
+  return contacts;
++}
++Bytes makeRemoveContact(uint32_t seq,const RosterContact& c,uint16_t minor){
++ if(c.id<20||c.id==0xffffffffu||c.email.empty()||(c.flags&2u))throw std::runtime_error("invalid MRIM contact for removal");
++ Packet p;p.sequence=seq;p.command=MODIFY_CONTACT;p.minor=minor;
++ put32(p.body,c.id);put32(p.body,c.flags|CONTACT_FLAG_REMOVED);put32(p.body,c.group);
++ putString(p.body,utf8ToMrimText(c.email));
++ const auto name=c.nickname.empty()?c.email:c.nickname;
++ putString(p.body,(minor>=20&&(c.flags&0x200u))?utf8ToUtf16le(name):utf8ToMrimText(name));
++ putString(p.body,c.phones);return encode(p);
++}
++ContactAck parseContactAck(const Packet& p){
++ if(p.command!=ADD_CONTACT_ACK&&p.command!=MODIFY_CONTACT_ACK)throw std::runtime_error("not a contact ACK");
++ size_t i=0;ContactAck a;a.status=u32(p.body,i);
++ if(p.command==ADD_CONTACT_ACK&&p.body.size()-i>=4)a.id=u32(p.body,i);
++ return a;
+ }
+ Bytes makeAddContact(uint32_t seq,const std::string& email){
+  Packet p;p.sequence=seq;p.command=ADD_CONTACT;
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.h
+@@ -3,9 +3,13 @@
+ #include <string>
+ #include <map>
+ namespace pmlmrim {
+-struct RosterContact { std::string email, nickname, groupName; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
++constexpr uint32_t CONTACT_FLAG_REMOVED=1u;
++struct RosterContact { std::string email, nickname, groupName, phones; uint32_t id=0; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
+ std::vector<RosterContact> parseRoster(const Packet&);
+ Bytes makeAddContact(uint32_t seq, const std::string& email);
++Bytes makeRemoveContact(uint32_t seq,const RosterContact&,uint16_t minor=15);
++struct ContactAck { uint32_t status=0,id=0xffffffffu; };
++ContactAck parseContactAck(const Packet&);
+ Bytes makeAuthorizationGrant(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationRequest(uint32_t seq, const std::string& email, const std::string& reason);
+ struct HelloAck { uint32_t pingSeconds=0; };
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
+@@ -8,7 +8,7 @@
+ using Bytes = std::vector<uint8_t>;
+ constexpr uint32_t MAGIC = 0xDEADBEEF;
+ constexpr size_t HEADER_SIZE = 44;
+-enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022 };
++enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, MODIFY_CONTACT=0x101B, MODIFY_CONTACT_ACK=0x101C, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022 };
+ enum Status : uint32_t { OFFLINE=0, ONLINE=1, AWAY=2, INVISIBLE=0x80000001u };
+ struct Packet { uint16_t major=1, minor=15; uint32_t sequence=0, command=0; Bytes body; };
+ void put16(Bytes&, uint16_t);
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.cpp
+@@ -627,7 +627,133 @@
+  MrimContactDiag("Ensure EXIT OK",(unsigned)c);
+  return c;
+ }
+-MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;auto c=EnsureContact(email);if(c&&!(flags&PALF_TEMPORARY)){Contact::PutOnList(c);Contact::Hide(c,false);if(m_online)SendPacket(pmlmrim::makeAddContact(++m_seq,email.c_str()));}return c;}
++
++// Server indices are valid only for the current roster/session. The durable
++// queue stores addresses, never indices, so a reconnect cannot delete a wrong row.
++static std::string RosterKey(std::string email){
++ for(char& ch:email)if(ch>='A'&&ch<='Z')ch=char(ch-'A'+'a');
++ return email;
++}
++std::string CMrimProto::DeleteQueueKey(){
++ const std::string login=RosterKey(getMStringA("Email").c_str());
++ if(login.empty()||login.find_first_of("\r\n")!=std::string::npos)return {};
++ T2Utf host(m_server);const int port=m_port;
++ const std::string key="PendingRosterDeletes/"+RosterKey(host.get())+":"+std::to_string(port)+"/"+login;
++ if(key.size()>250)return {};
++ return key;
++}
++std::set<std::string> CMrimProto::ReadDeleteQueue(const std::string& key){
++ std::set<std::string> result;if(key.empty())return result;
++ const std::string data=getMStringA(key.c_str()).c_str();
++ size_t at=0;while(at<data.size()){
++  const size_t end=data.find('\n',at);const auto email=data.substr(at,end==std::string::npos?end:end-at);
++  if(!email.empty())result.insert(email);
++  if(end==std::string::npos)break;at=end+1;
++ }
++ return result;
++}
++bool CMrimProto::WriteDeleteQueue(const std::string& key,const std::set<std::string>& queue){
++ if(key.empty())return false;
++ std::string data;for(const auto& email:queue){data+=email;data+='\n';}
++ // Write even the empty queue so the return code also reports storage errors.
++ return db_set_s(0,m_szModuleName,key.c_str(),data.c_str())==0;
++}
++void CMrimProto::ResetRosterTracking(const std::string& key){
++ mir_cslock lock(m_csRoster);m_rosterQueueKey=key;m_rosterReady=false;
++ m_serverRoster.clear();m_rosterAdds.clear();m_rosterDeletes.clear();m_deletedThisSession.clear();m_removedOnServer.clear();
++}
++// Called with m_csRoster held. Do not retry a rejected request on a timer:
++// its ID may have changed. The next complete roster supplies fresh IDs.
++void CMrimProto::SendQueuedDelete(const std::string& email){
++ if(!m_rosterReady||m_stop||m_rosterQueueKey.empty())return;
++ for(const auto& item:m_rosterDeletes)if(item.second==email)return;
++ auto it=m_serverRoster.find(email);if(it==m_serverRoster.end())return;
++ const uint32_t seq=++m_seq;
++ try{
++  const auto packet=pmlmrim::makeRemoveContact(seq,it->second,m_chatEnabled?20:15);
++  m_rosterDeletes[seq]=email;
++  if(SendPacket(packet)){debugLogA("MRIM DELETE sent seq=%u id=%u",seq,it->second.id);return;}
++ }catch(const std::exception& e){debugLogA("MRIM DELETE cannot encode: %s",e.what());}
++ m_rosterDeletes.erase(seq);debugLogA("MRIM DELETE send failed; queued for reconnect");
++}
++bool CMrimProto::OnContactDeleted(MCONTACT c,uint32_t flags){
++ // Do not echo a server-originated deletion, and leave conference handling alone.
++ if((flags&CDF_FROM_SERVER)||getByte(c,"ChatRoom",0))return true;
++ auto address=getMStringA(c,"Email");if(address.IsEmpty())address=getMStringA(c,"e-mail");
++ const auto email=RosterKey(address.c_str());
++ if(email.empty()||email.find('@')==std::string::npos||email.find_first_of("\r\n")!=std::string::npos||pmlmrim::isChatAddress(email))return true;
++ mir_cslock lock(m_csRoster);
++ const auto key=DeleteQueueKey();if(key.empty()){debugLogA("MRIM DELETE: account identity unavailable");return false;}
++ // The standard local delete (flags=0) must also remove permanent MRIM buddies.
++ // Ignore automatic cleanup of temporary, non-roster contacts.
++ if(!(flags&CDF_DEL_CONTACT)&&!Contact::OnList(c)&&m_serverRoster.count(email)==0)return true;
++ if(m_deletedThisSession.count(email)||m_removedOnServer.count(email))return true;
++ auto queue=ReadDeleteQueue(key);queue.insert(email);
++ if(!WriteDeleteQueue(key,queue)){debugLogA("MRIM DELETE could not persist queue");return false;}
++ if(key==m_rosterQueueKey)SendQueuedDelete(email);
++ return true;
++}
++void CMrimProto::TrackRoster(const std::vector<pmlmrim::RosterContact>& contacts){
++ mir_cslock lock(m_csRoster);
++ m_serverRoster.clear();m_removedOnServer.clear();
++ for(const auto& entry:contacts){
++  const auto email=RosterKey(entry.email);
++  if(entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)m_removedOnServer.insert(email);
++  else m_serverRoster[email]=entry;
++ }
++ // A live row wins over an older removed row for the same address.
++ for(const auto& item:m_serverRoster)m_removedOnServer.erase(item.first);
++ m_rosterReady=true;
++ if(m_rosterQueueKey.empty())return;
++ auto queue=ReadDeleteQueue(m_rosterQueueKey);auto updated=queue;
++ for(const auto& email:queue){
++  if(m_serverRoster.count(email)){SendQueuedDelete(email);continue;}
++  bool outstanding=false;
++  for(const auto& add:m_rosterAdds)if(add.second==email)outstanding=true;
++  for(const auto& del:m_rosterDeletes)if(del.second==email)outstanding=true;
++  if(!outstanding){updated.erase(email);m_deletedThisSession.insert(email);}
++ }
++ if(updated!=queue)WriteDeleteQueue(m_rosterQueueKey,updated);
++}
++bool CMrimProto::SuppressRosterContact(const std::string& address){
++ mir_cslock lock(m_csRoster);const auto email=RosterKey(address);
++ return m_removedOnServer.count(email)||m_deletedThisSession.count(email)||ReadDeleteQueue(m_rosterQueueKey).count(email);
++}
++void CMrimProto::HandleRosterAddAck(const pmlmrim::Packet& p){
++ mir_cslock lock(m_csRoster);auto it=m_rosterAdds.find(p.sequence);if(it==m_rosterAdds.end())return;
++ const auto ack=pmlmrim::parseContactAck(p);
++ const auto email=it->second;m_rosterAdds.erase(it);
++ if(ack.status==0&&ack.id>=20&&ack.id!=0xffffffffu){
++  pmlmrim::RosterContact entry;entry.email=email;entry.nickname=email;entry.id=ack.id;
++  m_serverRoster[email]=entry;m_removedOnServer.erase(email);
++  if(ReadDeleteQueue(m_rosterQueueKey).count(email))SendQueuedDelete(email);
++ }
++ debugLogA("MRIM ADD ack seq=%u status=%u id=%u",p.sequence,ack.status,ack.id);
++}
++void CMrimProto::HandleRosterDeleteAck(const pmlmrim::Packet& p){
++ mir_cslock lock(m_csRoster);auto it=m_rosterDeletes.find(p.sequence);if(it==m_rosterDeletes.end())return;
++ const auto ack=pmlmrim::parseContactAck(p);const auto email=it->second;m_rosterDeletes.erase(it);
++ if(ack.status==0){
++  m_serverRoster.erase(email);m_deletedThisSession.insert(email);
++  auto queue=ReadDeleteQueue(m_rosterQueueKey);queue.erase(email);WriteDeleteQueue(m_rosterQueueKey,queue);
++ }else debugLogA("MRIM DELETE rejected; will retry using next roster");
++ debugLogA("MRIM DELETE ack seq=%u status=%u",p.sequence,ack.status);
++}
++MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){
++ if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;
++ if(flags&PALF_TEMPORARY)return EnsureContact(email);
++ const auto address=RosterKey(email.c_str());
++ mir_cslock lock(m_csRoster);
++ for(const auto& del:m_rosterDeletes)if(del.second==address){debugLogA("MRIM ADD: removal awaiting ACK; retry after reconnect or ACK");return 0;}
++ const auto key=DeleteQueueKey();auto queue=ReadDeleteQueue(key);
++ if(queue.erase(address)&&!WriteDeleteQueue(key,queue))return 0;
++ m_deletedThisSession.erase(address);m_removedOnServer.erase(address);
++ auto c=EnsureContact(email);if(c){Contact::PutOnList(c);Contact::Hide(c,false);
++  if(m_online&&!m_stop){const auto seq=++m_seq;m_rosterAdds[seq]=address;
++   if(!SendPacket(pmlmrim::makeAddContact(seq,email.c_str())))m_rosterAdds.erase(seq);
++  }
++ }return c;
++}
+ bool CMrimProto::SendPacket(const pmlmrim::Bytes& data){mir_cslock l(m_csSend);if(!m_hConn)return false;size_t pos=0;while(pos<data.size()){int n=Netlib_Send(m_hConn,(const char*)data.data()+pos,(int)(data.size()-pos),0);if(n<=0)return false;pos+=n;}return true;}
+ int CMrimProto::SetStatus(int s){int old=m_iStatus;m_iDesiredStatus=s;if(s==ID_STATUS_OFFLINE){Shutdown();m_iStatus=ID_STATUS_OFFLINE;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
+  if(m_online){m_iStatus=s;const CMStringA requestedUri = getMStringA("XStatusRequestedUri");
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.h
+@@ -76,6 +76,21 @@
+  void __cdecl ProfileRequestThread(void*);
+  bool SendPacket(const pmlmrim::Bytes&);
+  void HandlePacket(const pmlmrim::Packet&);
++ mir_cs m_csRoster;
++ bool m_rosterReady=false;
++ std::string m_rosterQueueKey;
++ std::map<std::string,pmlmrim::RosterContact> m_serverRoster;
++ std::map<uint32_t,std::string> m_rosterAdds,m_rosterDeletes;
++ std::set<std::string> m_deletedThisSession,m_removedOnServer;
++ std::string DeleteQueueKey();
++ std::set<std::string> ReadDeleteQueue(const std::string&);
++ bool WriteDeleteQueue(const std::string&,const std::set<std::string>&);
++ void ResetRosterTracking(const std::string& = {});
++ void TrackRoster(const std::vector<pmlmrim::RosterContact>&);
++ bool SuppressRosterContact(const std::string&);
++ void SendQueuedDelete(const std::string&);
++ void HandleRosterAddAck(const pmlmrim::Packet&);
++ void HandleRosterDeleteAck(const pmlmrim::Packet&);
+  MCONTACT FindContact(const char*);
+  MCONTACT EnsureContact(const char*);
+  int ToMirandaStatus(uint32_t);
+@@ -89,6 +104,7 @@
+  CMOption<wchar_t*> m_avatarServer;
+  CMOption<int> m_avatarPort;
+  MCONTACT AddToList(int,PROTOSEARCHRESULT*) override;
++ bool OnContactDeleted(MCONTACT,uint32_t flags) override;
+  HANDLE SearchBasic(const wchar_t*) override;
+  HANDLE SearchByEmail(const wchar_t*) override;
+  INT_PTR GetCaps(int,MCONTACT = 0) override;
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/server.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/server.cpp
+@@ -56,7 +56,7 @@
+   HandleFileOfferAck(pmlmrim::parseFileOfferAck(p));
+   return;
+  }
+- if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
++ if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");ResetRosterTracking(DeleteQueueKey());auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
+  const auto title=getMStringA("XStatusRequestedTitle");
+  const auto message=getMStringA("XStatusRequestedMessage");
+  const bool extended = !uri.IsEmpty() && MrimIsSupportedXStatus(uri.c_str());
+@@ -69,7 +69,9 @@
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+   MrimX86Trace("ROSTER parse BEFORE",p.command);auto contacts=pmlmrim::parseRoster(p);MrimX86Trace("ROSTER parsed",(unsigned)contacts.size());unsigned count=0;debugLogA("MRIM roster: parsed=%u body=%u command=0x%04X",(unsigned)contacts.size(),(unsigned)p.body.size(),p.command);
++  TrackRoster(contacts);
+   for(const auto& entry:contacts){
++   if((entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)||SuppressRosterContact(entry.email))continue;
+    if(m_chatEnabled && pmlmrim::isChatAddress(entry.email)){if(!(entry.flags&1u))EnsureChat(entry.email,entry.nickname);continue;}
+    MrimX86Trace("EnsureContact BEFORE");
+    MCONTACT c=EnsureContact(entry.email.c_str());
+@@ -243,7 +245,9 @@
+   ProtoBroadcastAsync(c,ACKTYPE_GETINFO,ACKRESULT_SUCCESS,(HANDLE)1,0);
+   return;
+  }
++ if(p.command==pmlmrim::MODIFY_CONTACT_ACK){HandleRosterDeleteAck(p);return;}
+  if(p.command==pmlmrim::ADD_CONTACT_ACK){
++  HandleRosterAddAck(p);
+   std::string title,join;{mir_cslock l(m_csPending);auto it=m_chatCreates.find(p.sequence);if(it!=m_chatCreates.end()){title=it->second;m_chatCreates.erase(it);}auto j=m_chatJoins.find(p.sequence);if(j!=m_chatJoins.end()){join=j->second;m_chatJoins.erase(j);}}
+   if(!join.empty()&&p.body.size()>=8&&p.body[0]==0&&p.body[1]==0&&p.body[2]==0&&p.body[3]==0){EnsureChat(join);}
+   if(!title.empty()){auto room=pmlmrim::parseChatAddAck(p);if(!room.empty())EnsureChat(room,title);else debugLogA("MRIM conference creation rejected seq=%u",p.sequence);}
+@@ -251,6 +255,7 @@
+  if(p.command==pmlmrim::USER_STATUS){
+   const auto s=pmlmrim::parseStatusUpdate(p);
+   if(m_chatEnabled && pmlmrim::isChatAddress(s.email))return;
++  if(SuppressRosterContact(s.email))return;
+   auto c=EnsureContact(s.email.c_str());
+   if(c){
+    const WORD oldIconStatus = getWord(c,"Status",ID_STATUS_OFFLINE);
+@@ -400,6 +405,7 @@
+  }
+ }
+ void CMrimProto::ServerThread(void*){
++ ResetRosterTracking();
+  m_chatEnabled=getByte("EnableConferences",0)!=0;
+  T2Utf host(m_server);int port=m_port;if(port<1||port>65535)port=2042;
+  HNETLIBCONN conn=Netlib_OpenConnection(m_hNetlibUser,host,port,20);
+@@ -452,6 +458,7 @@
+   for (HANDLE handle : interrupted)
+    ProtoBroadcastAck(0,ACKTYPE_SEARCH,ACKRESULT_FAILED,handle,0);
+  }
++ ResetRosterTracking();
+  m_online=false;Chat_Control(m_szModuleName,SESSION_OFFLINE);int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
+  for (auto &c : AccContacts()) { if(getByte(c,"ChatRoom",0))continue;setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
+  if(old!=ID_STATUS_OFFLINE)ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);
+--- /dev/null
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/tests/roster_delete_test.cpp
+@@ -0,0 +1,21 @@
++#include "mrim_session.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static void row(Bytes& body,uint32_t flags,const std::string& email,const std::string& nick,const std::string& phone){
++ put32(body,flags);put32(body,3);putString(body,email);putString(body,nick);put32(body,1);put32(body,0);putString(body,phone);
++}
++int main(){
++ Packet roster;roster.command=CONTACT_LIST2;put32(roster.body,0);put32(roster.body,1);putString(roster.body,"us");putString(roster.body,"uussuus");put32(roster.body,2);putString(roster.body,"General");
++ row(roster.body,0,"one@example.org","One","");row(roster.body,0,"phone","Phone","123");row(roster.body,1,"gone@example.org","Gone","");row(roster.body,8,"last@example.org","Last","555");
++ auto contacts=parseRoster(roster);assert(contacts.size()==3);assert(contacts[0].id==20&&contacts[1].id==22&&contacts[2].id==23);assert(contacts[1].flags&CONTACT_FLAG_REMOVED);assert(contacts[2].phones=="555"&&contacts[2].group==3);
++ Packet got;auto raw=makeRemoveContact(91,contacts[2]);assert(decodeOne(raw,got)&&raw.empty());assert(got.command==0x101b&&got.sequence==91&&got.minor==15);
++ Bytes expected;put32(expected,23);put32(expected,9);put32(expected,3);putString(expected,"last@example.org");putString(expected,"Last");putString(expected,"555");assert(got.body==expected);
++ auto unicode=contacts[2];unicode.flags=0x200;unicode.nickname=u8"Тест";raw=makeRemoveContact(92,unicode,20);assert(decodeOne(raw,got)&&got.minor==20);expected.clear();put32(expected,23);put32(expected,0x201);put32(expected,3);putString(expected,"last@example.org");putString(expected,std::string("\x22\x04\x35\x04\x41\x04\x42\x04",8));putString(expected,"555");assert(got.body==expected);
++ bool bad=false;try{auto c=contacts[2];c.id=0;makeRemoveContact(1,c);}catch(const std::exception&){bad=true;}assert(bad);
++ Packet ack;ack.command=ADD_CONTACT_ACK;put32(ack.body,0);put32(ack.body,44);auto a=parseContactAck(ack);assert(a.status==0&&a.id==44);ack.body.resize(4);assert(parseContactAck(ack).id==0xffffffffu);ack.command=MODIFY_CONTACT_ACK;assert(parseContactAck(ack).status==0);ack.body[0]=4;assert(parseContactAck(ack).status==4);ack.body.resize(3);bad=false;try{parseContactAck(ack);}catch(const std::exception&){bad=true;}assert(bad);
++ Packet old;old.command=CONTACT_LIST_ACK;put32(old.body,0);put32(old.body,0xA00+3*0x100);old.body.resize(8+0xA00,0);
++ for(auto s:{std::string("00000000 00000000 one@example.org 03One"),std::string("invalid"),std::string("00000000 00000001 last@example.org 04Last")}){s.resize(0x100,' ');old.body.insert(old.body.end(),s.begin(),s.end());}
++ contacts=parseRoster(old);assert(contacts.size()==2&&contacts[0].id==20&&contacts[1].id==22&&contacts[1].group==1);
++ std::cout<<"Roster delete codec: passed\n";
++}
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -237,6 +237,7 @@
+    const std::string flags=token(),group=token(),address=token();
+    if(address.empty()||address.find('@')==std::string::npos)continue;
+    RosterContact c;
++   c.id=20u+static_cast<uint32_t>(rec);
+    c.email=mrimTextToUtf8(address);
+    try{c.flags=static_cast<uint32_t>(std::stoul(flags,nullptr,16));
+        c.group=static_cast<uint32_t>(std::stoul(group,nullptr,16));}
+@@ -273,14 +274,16 @@
+     if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+  for(uint32_t j=0;j<groupCount;++j)readFields(groupMask,nullptr);
+  std::vector<RosterContact> contacts;
++ uint32_t row=0;
+  while(i<p.body.size()){
+-  const size_t before=i; RosterContact c;readFields(contactMask,&c);
++  if(row>=100000)throw std::runtime_error("MRIM roster too large");
++  const size_t before=i; RosterContact c;c.id=20u+row++;readFields(contactMask,&c);
+   if(i==before)throw std::runtime_error("zero-length MRIM roster record");
+   // Keep every valid address, including contacts with server-side flags.
+   // Hiding or filtering them is a UI policy, not a wire parser decision.
+@@ -288,6 +291,21 @@
+   if(contacts.size()>100000)throw std::runtime_error("MRIM roster too large");
+  }
+  return contacts;
++}
++Bytes makeRemoveContact(uint32_t seq,const RosterContact& c,uint16_t minor){
++ if(c.id<20||c.id==0xffffffffu||c.email.empty()||(c.flags&2u))throw std::runtime_error("invalid MRIM contact for removal");
++ Packet p;p.sequence=seq;p.command=MODIFY_CONTACT;p.minor=minor;
++ put32(p.body,c.id);put32(p.body,c.flags|CONTACT_FLAG_REMOVED);put32(p.body,c.group);
++ putString(p.body,utf8ToMrimText(c.email));
++ const auto name=c.nickname.empty()?c.email:c.nickname;
++ putString(p.body,(minor>=20&&(c.flags&0x200u))?utf8ToUtf16le(name):utf8ToMrimText(name));
++ putString(p.body,c.phones);return encode(p);
++}
++ContactAck parseContactAck(const Packet& p){
++ if(p.command!=ADD_CONTACT_ACK&&p.command!=MODIFY_CONTACT_ACK)throw std::runtime_error("not a contact ACK");
++ size_t i=0;ContactAck a;a.status=u32(p.body,i);
++ if(p.command==ADD_CONTACT_ACK&&p.body.size()-i>=4)a.id=u32(p.body,i);
++ return a;
+ }
+ Bytes makeAddContact(uint32_t seq,const std::string& email){
+  Packet p;p.sequence=seq;p.command=ADD_CONTACT;
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.h
+@@ -3,9 +3,13 @@
+ #include <string>
+ #include <map>
+ namespace pmlmrim {
+-struct RosterContact { std::string email, nickname; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
++constexpr uint32_t CONTACT_FLAG_REMOVED=1u;
++struct RosterContact { std::string email, nickname, phones; uint32_t id=0; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
+ std::vector<RosterContact> parseRoster(const Packet&);
+ Bytes makeAddContact(uint32_t seq, const std::string& email);
++Bytes makeRemoveContact(uint32_t seq,const RosterContact&,uint16_t minor=15);
++struct ContactAck { uint32_t status=0,id=0xffffffffu; };
++ContactAck parseContactAck(const Packet&);
+ Bytes makeAuthorizationGrant(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationRequest(uint32_t seq, const std::string& email, const std::string& reason);
+ struct HelloAck { uint32_t pingSeconds=0; };
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
+@@ -8,7 +8,7 @@
+ using Bytes = std::vector<uint8_t>;
+ constexpr uint32_t MAGIC = 0xDEADBEEF;
+ constexpr size_t HEADER_SIZE = 44;
+-enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022, CHANGE_USER_BLOG_STATUS=0x1064, USER_BLOG_STATUS=0x1063 };
++enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, MODIFY_CONTACT=0x101B, MODIFY_CONTACT_ACK=0x101C, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022, CHANGE_USER_BLOG_STATUS=0x1064, USER_BLOG_STATUS=0x1063 };
+ enum Status : uint32_t { OFFLINE=0, ONLINE=1, AWAY=2, INVISIBLE=0x80000001u };
+ struct Packet { uint16_t major=1, minor=15; uint32_t sequence=0, command=0; Bytes body; };
+ void put16(Bytes&, uint16_t);
+--- a/x64/0.96.7/protocols/PMLMRIM/src/proto.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/proto.cpp
+@@ -531,7 +531,133 @@
+  }
+  c=db_add_contact(); if(c) Proto_AddToContact(c,m_szModuleName);
+  if(c){setString(c,"Email",email);setWord(c,"Status",ID_STATUS_OFFLINE);}return c;}
+-MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;auto c=EnsureContact(email);if(c&&!(flags&PALF_TEMPORARY)){Contact::PutOnList(c);Contact::Hide(c,false);if(m_online)SendPacket(pmlmrim::makeAddContact(++m_seq,email.c_str()));}return c;}
++
++// Server indices are valid only for the current roster/session. The durable
++// queue stores addresses, never indices, so a reconnect cannot delete a wrong row.
++static std::string RosterKey(std::string email){
++ for(char& ch:email)if(ch>='A'&&ch<='Z')ch=char(ch-'A'+'a');
++ return email;
++}
++std::string CMrimProto::DeleteQueueKey(){
++ const std::string login=RosterKey(getMStringA("Email").c_str());
++ if(login.empty()||login.find_first_of("\r\n")!=std::string::npos)return {};
++ T2Utf host(m_server);const int port=m_port;
++ const std::string key="PendingRosterDeletes/"+RosterKey(host.get())+":"+std::to_string(port)+"/"+login;
++ if(key.size()>250)return {};
++ return key;
++}
++std::set<std::string> CMrimProto::ReadDeleteQueue(const std::string& key){
++ std::set<std::string> result;if(key.empty())return result;
++ const std::string data=getMStringA(key.c_str()).c_str();
++ size_t at=0;while(at<data.size()){
++  const size_t end=data.find('\n',at);const auto email=data.substr(at,end==std::string::npos?end:end-at);
++  if(!email.empty())result.insert(email);
++  if(end==std::string::npos)break;at=end+1;
++ }
++ return result;
++}
++bool CMrimProto::WriteDeleteQueue(const std::string& key,const std::set<std::string>& queue){
++ if(key.empty())return false;
++ std::string data;for(const auto& email:queue){data+=email;data+='\n';}
++ // Write even the empty queue so the return code also reports storage errors.
++ return db_set_s(0,m_szModuleName,key.c_str(),data.c_str())==0;
++}
++void CMrimProto::ResetRosterTracking(const std::string& key){
++ mir_cslock lock(m_csRoster);m_rosterQueueKey=key;m_rosterReady=false;
++ m_serverRoster.clear();m_rosterAdds.clear();m_rosterDeletes.clear();m_deletedThisSession.clear();m_removedOnServer.clear();
++}
++// Called with m_csRoster held. Do not retry a rejected request on a timer:
++// its ID may have changed. The next complete roster supplies fresh IDs.
++void CMrimProto::SendQueuedDelete(const std::string& email){
++ if(!m_rosterReady||m_stop||m_rosterQueueKey.empty())return;
++ for(const auto& item:m_rosterDeletes)if(item.second==email)return;
++ auto it=m_serverRoster.find(email);if(it==m_serverRoster.end())return;
++ const uint32_t seq=++m_seq;
++ try{
++  const auto packet=pmlmrim::makeRemoveContact(seq,it->second,m_chatEnabled?20:15);
++  m_rosterDeletes[seq]=email;
++  if(SendPacket(packet)){debugLogA("MRIM DELETE sent seq=%u id=%u",seq,it->second.id);return;}
++ }catch(const std::exception& e){debugLogA("MRIM DELETE cannot encode: %s",e.what());}
++ m_rosterDeletes.erase(seq);debugLogA("MRIM DELETE send failed; queued for reconnect");
++}
++bool CMrimProto::OnContactDeleted(MCONTACT c,uint32_t flags){
++ // Do not echo a server-originated deletion, and leave conference handling alone.
++ if((flags&CDF_FROM_SERVER)||getByte(c,"ChatRoom",0))return true;
++ auto address=getMStringA(c,"Email");if(address.IsEmpty())address=getMStringA(c,"e-mail");
++ const auto email=RosterKey(address.c_str());
++ if(email.empty()||email.find('@')==std::string::npos||email.find_first_of("\r\n")!=std::string::npos||pmlmrim::isChatAddress(email))return true;
++ mir_cslock lock(m_csRoster);
++ const auto key=DeleteQueueKey();if(key.empty()){debugLogA("MRIM DELETE: account identity unavailable");return false;}
++ // The standard local delete (flags=0) must also remove permanent MRIM buddies.
++ // Ignore automatic cleanup of temporary, non-roster contacts.
++ if(!(flags&CDF_DEL_CONTACT)&&!Contact::OnList(c)&&m_serverRoster.count(email)==0)return true;
++ if(m_deletedThisSession.count(email)||m_removedOnServer.count(email))return true;
++ auto queue=ReadDeleteQueue(key);queue.insert(email);
++ if(!WriteDeleteQueue(key,queue)){debugLogA("MRIM DELETE could not persist queue");return false;}
++ if(key==m_rosterQueueKey)SendQueuedDelete(email);
++ return true;
++}
++void CMrimProto::TrackRoster(const std::vector<pmlmrim::RosterContact>& contacts){
++ mir_cslock lock(m_csRoster);
++ m_serverRoster.clear();m_removedOnServer.clear();
++ for(const auto& entry:contacts){
++  const auto email=RosterKey(entry.email);
++  if(entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)m_removedOnServer.insert(email);
++  else m_serverRoster[email]=entry;
++ }
++ // A live row wins over an older removed row for the same address.
++ for(const auto& item:m_serverRoster)m_removedOnServer.erase(item.first);
++ m_rosterReady=true;
++ if(m_rosterQueueKey.empty())return;
++ auto queue=ReadDeleteQueue(m_rosterQueueKey);auto updated=queue;
++ for(const auto& email:queue){
++  if(m_serverRoster.count(email)){SendQueuedDelete(email);continue;}
++  bool outstanding=false;
++  for(const auto& add:m_rosterAdds)if(add.second==email)outstanding=true;
++  for(const auto& del:m_rosterDeletes)if(del.second==email)outstanding=true;
++  if(!outstanding){updated.erase(email);m_deletedThisSession.insert(email);}
++ }
++ if(updated!=queue)WriteDeleteQueue(m_rosterQueueKey,updated);
++}
++bool CMrimProto::SuppressRosterContact(const std::string& address){
++ mir_cslock lock(m_csRoster);const auto email=RosterKey(address);
++ return m_removedOnServer.count(email)||m_deletedThisSession.count(email)||ReadDeleteQueue(m_rosterQueueKey).count(email);
++}
++void CMrimProto::HandleRosterAddAck(const pmlmrim::Packet& p){
++ mir_cslock lock(m_csRoster);auto it=m_rosterAdds.find(p.sequence);if(it==m_rosterAdds.end())return;
++ const auto ack=pmlmrim::parseContactAck(p);
++ const auto email=it->second;m_rosterAdds.erase(it);
++ if(ack.status==0&&ack.id>=20&&ack.id!=0xffffffffu){
++  pmlmrim::RosterContact entry;entry.email=email;entry.nickname=email;entry.id=ack.id;
++  m_serverRoster[email]=entry;m_removedOnServer.erase(email);
++  if(ReadDeleteQueue(m_rosterQueueKey).count(email))SendQueuedDelete(email);
++ }
++ debugLogA("MRIM ADD ack seq=%u status=%u id=%u",p.sequence,ack.status,ack.id);
++}
++void CMrimProto::HandleRosterDeleteAck(const pmlmrim::Packet& p){
++ mir_cslock lock(m_csRoster);auto it=m_rosterDeletes.find(p.sequence);if(it==m_rosterDeletes.end())return;
++ const auto ack=pmlmrim::parseContactAck(p);const auto email=it->second;m_rosterDeletes.erase(it);
++ if(ack.status==0){
++  m_serverRoster.erase(email);m_deletedThisSession.insert(email);
++  auto queue=ReadDeleteQueue(m_rosterQueueKey);queue.erase(email);WriteDeleteQueue(m_rosterQueueKey,queue);
++ }else debugLogA("MRIM DELETE rejected; will retry using next roster");
++ debugLogA("MRIM DELETE ack seq=%u status=%u",p.sequence,ack.status);
++}
++MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){
++ if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;
++ if(flags&PALF_TEMPORARY)return EnsureContact(email);
++ const auto address=RosterKey(email.c_str());
++ mir_cslock lock(m_csRoster);
++ for(const auto& del:m_rosterDeletes)if(del.second==address){debugLogA("MRIM ADD: removal awaiting ACK; retry after reconnect or ACK");return 0;}
++ const auto key=DeleteQueueKey();auto queue=ReadDeleteQueue(key);
++ if(queue.erase(address)&&!WriteDeleteQueue(key,queue))return 0;
++ m_deletedThisSession.erase(address);m_removedOnServer.erase(address);
++ auto c=EnsureContact(email);if(c){Contact::PutOnList(c);Contact::Hide(c,false);
++  if(m_online&&!m_stop){const auto seq=++m_seq;m_rosterAdds[seq]=address;
++   if(!SendPacket(pmlmrim::makeAddContact(seq,email.c_str())))m_rosterAdds.erase(seq);
++  }
++ }return c;
++}
+ bool CMrimProto::SendPacket(const pmlmrim::Bytes& data){mir_cslock l(m_csSend);if(!m_hConn)return false;size_t pos=0;while(pos<data.size()){int n=Netlib_Send(m_hConn,(const char*)data.data()+pos,(int)(data.size()-pos),0);if(n<=0)return false;pos+=n;}return true;}
+ int CMrimProto::SetStatus(int s){int old=m_iStatus;m_iDesiredStatus=s;if(s==ID_STATUS_OFFLINE){Shutdown();m_iStatus=ID_STATUS_OFFLINE;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
+  if(m_online){m_iStatus=s;const CMStringA requestedUri = getMStringA("XStatusRequestedUri");
+--- a/x64/0.96.7/protocols/PMLMRIM/src/proto.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/proto.h
+@@ -79,6 +79,21 @@
+  void __cdecl ProfileRequestThread(void*);
+  bool SendPacket(const pmlmrim::Bytes&);
+  void HandlePacket(const pmlmrim::Packet&);
++ mir_cs m_csRoster;
++ bool m_rosterReady=false;
++ std::string m_rosterQueueKey;
++ std::map<std::string,pmlmrim::RosterContact> m_serverRoster;
++ std::map<uint32_t,std::string> m_rosterAdds,m_rosterDeletes;
++ std::set<std::string> m_deletedThisSession,m_removedOnServer;
++ std::string DeleteQueueKey();
++ std::set<std::string> ReadDeleteQueue(const std::string&);
++ bool WriteDeleteQueue(const std::string&,const std::set<std::string>&);
++ void ResetRosterTracking(const std::string& = {});
++ void TrackRoster(const std::vector<pmlmrim::RosterContact>&);
++ bool SuppressRosterContact(const std::string&);
++ void SendQueuedDelete(const std::string&);
++ void HandleRosterAddAck(const pmlmrim::Packet&);
++ void HandleRosterDeleteAck(const pmlmrim::Packet&);
+  MCONTACT FindContact(const char*);
+  MCONTACT EnsureContact(const char*);
+  int ToMirandaStatus(uint32_t);
+@@ -92,6 +107,7 @@
+  CMOption<wchar_t*> m_avatarServer;
+  CMOption<int> m_avatarPort;
+  MCONTACT AddToList(int,PROTOSEARCHRESULT*) override;
++ bool OnContactDeleted(MCONTACT,uint32_t flags) override;
+  HANDLE SearchBasic(const wchar_t*) override;
+  HANDLE SearchByEmail(const wchar_t*) override;
+  INT_PTR GetCaps(int,MCONTACT = 0) override;
+--- a/x64/0.96.7/protocols/PMLMRIM/src/server.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/server.cpp
+@@ -47,7 +47,7 @@
+   if(c) setWString(c,"LastMicroblog",entry.text.c_str());
+   return;
+  }
+- if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
++ if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");ResetRosterTracking(DeleteQueueKey());auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
+  const auto title=getMStringA("XStatusRequestedTitle");
+  const auto message=getMStringA("XStatusRequestedMessage");
+  const bool extended = !uri.IsEmpty() && MrimIsSupportedXStatus(uri.c_str());
+@@ -60,7 +60,9 @@
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+   auto contacts=pmlmrim::parseRoster(p);unsigned count=0;debugLogA("MRIM roster: parsed=%u body=%u command=0x%04X",(unsigned)contacts.size(),(unsigned)p.body.size(),p.command);
++  TrackRoster(contacts);
+   for(const auto& entry:contacts){
++   if((entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)||SuppressRosterContact(entry.email))continue;
+    if(m_chatEnabled && pmlmrim::isChatAddress(entry.email)){if(!(entry.flags&1u))EnsureChat(entry.email,entry.nickname);continue;}
+    MCONTACT c=EnsureContact(entry.email.c_str());if(!c)continue;
+    if(entry.hasServerFlags)setByte(c,"Auth",(entry.serverFlags&1u)?1:0);
+@@ -178,7 +180,9 @@
+   ProtoBroadcastAsync(c,ACKTYPE_GETINFO,ACKRESULT_SUCCESS,(HANDLE)1,0);
+   return;
+  }
++ if(p.command==pmlmrim::MODIFY_CONTACT_ACK){HandleRosterDeleteAck(p);return;}
+  if(p.command==pmlmrim::ADD_CONTACT_ACK){
++  HandleRosterAddAck(p);
+   std::string title,join;{mir_cslock l(m_csPending);auto it=m_chatCreates.find(p.sequence);if(it!=m_chatCreates.end()){title=it->second;m_chatCreates.erase(it);}auto j=m_chatJoins.find(p.sequence);if(j!=m_chatJoins.end()){join=j->second;m_chatJoins.erase(j);}}
+   if(!join.empty()&&p.body.size()>=8&&p.body[0]==0&&p.body[1]==0&&p.body[2]==0&&p.body[3]==0){EnsureChat(join);}
+   if(!title.empty()){auto room=pmlmrim::parseChatAddAck(p);if(!room.empty())EnsureChat(room,title);else debugLogA("MRIM conference creation rejected seq=%u",p.sequence);}
+@@ -186,6 +190,7 @@
+  if(p.command==pmlmrim::USER_STATUS){
+   const auto s=pmlmrim::parseStatusUpdate(p);
+   if(m_chatEnabled && pmlmrim::isChatAddress(s.email))return;
++  if(SuppressRosterContact(s.email))return;
+   auto c=EnsureContact(s.email.c_str());
+   if(c){
+    setWord(c,"Status",ToMirandaStatus(s.status));
+@@ -325,6 +330,7 @@
+  }
+ }
+ void CMrimProto::ServerThread(void*){
++ ResetRosterTracking();
+  m_chatEnabled=getByte("EnableConferences",0)!=0;
+  T2Utf host(m_server);int port=m_port;if(port<1||port>65535)port=2041;
+  // Native MRIM port is normally 2041; port 2042 is a text redirector,
+@@ -409,6 +415,7 @@
+   for (HANDLE handle : interrupted)
+    ProtoBroadcastAck(0,ACKTYPE_SEARCH,ACKRESULT_FAILED,handle,0);
+  }
++ ResetRosterTracking();
+  m_online=false;Chat_Control(m_szModuleName,SESSION_OFFLINE);int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
+  for (auto &c : AccContacts()) { if(getByte(c,"ChatRoom",0))continue;setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
+  if(old!=ID_STATUS_OFFLINE)ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);
+--- /dev/null
++++ b/x64/0.96.7/protocols/PMLMRIM/tests/roster_delete_test.cpp
+@@ -0,0 +1,21 @@
++#include "mrim_session.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static void row(Bytes& body,uint32_t flags,const std::string& email,const std::string& nick,const std::string& phone){
++ put32(body,flags);put32(body,3);putString(body,email);putString(body,nick);put32(body,1);put32(body,0);putString(body,phone);
++}
++int main(){
++ Packet roster;roster.command=CONTACT_LIST2;put32(roster.body,0);put32(roster.body,1);putString(roster.body,"us");putString(roster.body,"uussuus");put32(roster.body,2);putString(roster.body,"General");
++ row(roster.body,0,"one@example.org","One","");row(roster.body,0,"phone","Phone","123");row(roster.body,1,"gone@example.org","Gone","");row(roster.body,8,"last@example.org","Last","555");
++ auto contacts=parseRoster(roster);assert(contacts.size()==3);assert(contacts[0].id==20&&contacts[1].id==22&&contacts[2].id==23);assert(contacts[1].flags&CONTACT_FLAG_REMOVED);assert(contacts[2].phones=="555"&&contacts[2].group==3);
++ Packet got;auto raw=makeRemoveContact(91,contacts[2]);assert(decodeOne(raw,got)&&raw.empty());assert(got.command==0x101b&&got.sequence==91&&got.minor==15);
++ Bytes expected;put32(expected,23);put32(expected,9);put32(expected,3);putString(expected,"last@example.org");putString(expected,"Last");putString(expected,"555");assert(got.body==expected);
++ auto unicode=contacts[2];unicode.flags=0x200;unicode.nickname=u8"Тест";raw=makeRemoveContact(92,unicode,20);assert(decodeOne(raw,got)&&got.minor==20);expected.clear();put32(expected,23);put32(expected,0x201);put32(expected,3);putString(expected,"last@example.org");putString(expected,std::string("\x22\x04\x35\x04\x41\x04\x42\x04",8));putString(expected,"555");assert(got.body==expected);
++ bool bad=false;try{auto c=contacts[2];c.id=0;makeRemoveContact(1,c);}catch(const std::exception&){bad=true;}assert(bad);
++ Packet ack;ack.command=ADD_CONTACT_ACK;put32(ack.body,0);put32(ack.body,44);auto a=parseContactAck(ack);assert(a.status==0&&a.id==44);ack.body.resize(4);assert(parseContactAck(ack).id==0xffffffffu);ack.command=MODIFY_CONTACT_ACK;assert(parseContactAck(ack).status==0);ack.body[0]=4;assert(parseContactAck(ack).status==4);ack.body.resize(3);bad=false;try{parseContactAck(ack);}catch(const std::exception&){bad=true;}assert(bad);
++ Packet old;old.command=CONTACT_LIST_ACK;put32(old.body,0);put32(old.body,0xA00+3*0x100);old.body.resize(8+0xA00,0);
++ for(auto s:{std::string("00000000 00000000 one@example.org 03One"),std::string("invalid"),std::string("00000000 00000001 last@example.org 04Last")}){s.resize(0x100,' ');old.body.insert(old.body.end(),s.begin(),s.end());}
++ contacts=parseRoster(old);assert(contacts.size()==2&&contacts[0].id==20&&contacts[1].id==22&&contacts[1].group==1);
++ std::cout<<"Roster delete codec: passed\n";
++}
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -237,6 +237,7 @@
+    const std::string flags=token(),group=token(),address=token();
+    if(address.empty()||address.find('@')==std::string::npos)continue;
+    RosterContact c;
++   c.id=20u+static_cast<uint32_t>(rec);
+    c.email=mrimTextToUtf8(address);
+    try{c.flags=static_cast<uint32_t>(std::stoul(flags,nullptr,16));
+        c.group=static_cast<uint32_t>(std::stoul(group,nullptr,16));}
+@@ -273,14 +274,16 @@
+     if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+  for(uint32_t j=0;j<groupCount;++j)readFields(groupMask,nullptr);
+  std::vector<RosterContact> contacts;
++ uint32_t row=0;
+  while(i<p.body.size()){
+-  const size_t before=i; RosterContact c;readFields(contactMask,&c);
++  if(row>=100000)throw std::runtime_error("MRIM roster too large");
++  const size_t before=i; RosterContact c;c.id=20u+row++;readFields(contactMask,&c);
+   if(i==before)throw std::runtime_error("zero-length MRIM roster record");
+   // Keep every valid address, including contacts with server-side flags.
+   // Hiding or filtering them is a UI policy, not a wire parser decision.
+@@ -288,6 +291,21 @@
+   if(contacts.size()>100000)throw std::runtime_error("MRIM roster too large");
+  }
+  return contacts;
++}
++Bytes makeRemoveContact(uint32_t seq,const RosterContact& c,uint16_t minor){
++ if(c.id<20||c.id==0xffffffffu||c.email.empty()||(c.flags&2u))throw std::runtime_error("invalid MRIM contact for removal");
++ Packet p;p.sequence=seq;p.command=MODIFY_CONTACT;p.minor=minor;
++ put32(p.body,c.id);put32(p.body,c.flags|CONTACT_FLAG_REMOVED);put32(p.body,c.group);
++ putString(p.body,utf8ToMrimText(c.email));
++ const auto name=c.nickname.empty()?c.email:c.nickname;
++ putString(p.body,(minor>=20&&(c.flags&0x200u))?utf8ToUtf16le(name):utf8ToMrimText(name));
++ putString(p.body,c.phones);return encode(p);
++}
++ContactAck parseContactAck(const Packet& p){
++ if(p.command!=ADD_CONTACT_ACK&&p.command!=MODIFY_CONTACT_ACK)throw std::runtime_error("not a contact ACK");
++ size_t i=0;ContactAck a;a.status=u32(p.body,i);
++ if(p.command==ADD_CONTACT_ACK&&p.body.size()-i>=4)a.id=u32(p.body,i);
++ return a;
+ }
+ Bytes makeAddContact(uint32_t seq,const std::string& email){
+  Packet p;p.sequence=seq;p.command=ADD_CONTACT;
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.h
+@@ -3,9 +3,13 @@
+ #include <string>
+ #include <map>
+ namespace pmlmrim {
+-struct RosterContact { std::string email, nickname; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
++constexpr uint32_t CONTACT_FLAG_REMOVED=1u;
++struct RosterContact { std::string email, nickname, phones; uint32_t id=0; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
+ std::vector<RosterContact> parseRoster(const Packet&);
+ Bytes makeAddContact(uint32_t seq, const std::string& email);
++Bytes makeRemoveContact(uint32_t seq,const RosterContact&,uint16_t minor=15);
++struct ContactAck { uint32_t status=0,id=0xffffffffu; };
++ContactAck parseContactAck(const Packet&);
+ Bytes makeAuthorizationGrant(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationRequest(uint32_t seq, const std::string& email, const std::string& reason);
+ struct HelloAck { uint32_t pingSeconds=0; };
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
+@@ -8,7 +8,7 @@
+ using Bytes = std::vector<uint8_t>;
+ constexpr uint32_t MAGIC = 0xDEADBEEF;
+ constexpr size_t HEADER_SIZE = 44;
+-enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022 };
++enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, MODIFY_CONTACT=0x101B, MODIFY_CONTACT_ACK=0x101C, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022 };
+ enum Status : uint32_t { OFFLINE=0, ONLINE=1, AWAY=2, INVISIBLE=0x80000001u };
+ struct Packet { uint16_t major=1, minor=15; uint32_t sequence=0, command=0; Bytes body; };
+ void put16(Bytes&, uint16_t);
+--- a/x64/0.96.8/protocols/PMLMRIM/src/proto.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/proto.cpp
+@@ -475,7 +475,133 @@
+  }
+ c=db_add_contact(m_szModuleName, 0);
+  if(c){setString(c,"Email",email);setWord(c,"Status",ID_STATUS_OFFLINE);}return c;}
+-MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;auto c=EnsureContact(email);if(c&&!(flags&PALF_TEMPORARY)){Contact::PutOnList(c);Contact::Hide(c,false);if(m_online)SendPacket(pmlmrim::makeAddContact(++m_seq,email.c_str()));}return c;}
++
++// Server indices are valid only for the current roster/session. The durable
++// queue stores addresses, never indices, so a reconnect cannot delete a wrong row.
++static std::string RosterKey(std::string email){
++ for(char& ch:email)if(ch>='A'&&ch<='Z')ch=char(ch-'A'+'a');
++ return email;
++}
++std::string CMrimProto::DeleteQueueKey(){
++ const std::string login=RosterKey(getMStringA("Email").c_str());
++ if(login.empty()||login.find_first_of("\r\n")!=std::string::npos)return {};
++ T2Utf host(m_server);const int port=m_port;
++ const std::string key="PendingRosterDeletes/"+RosterKey(host.get())+":"+std::to_string(port)+"/"+login;
++ if(key.size()>250)return {};
++ return key;
++}
++std::set<std::string> CMrimProto::ReadDeleteQueue(const std::string& key){
++ std::set<std::string> result;if(key.empty())return result;
++ const std::string data=getMStringA(key.c_str()).c_str();
++ size_t at=0;while(at<data.size()){
++  const size_t end=data.find('\n',at);const auto email=data.substr(at,end==std::string::npos?end:end-at);
++  if(!email.empty())result.insert(email);
++  if(end==std::string::npos)break;at=end+1;
++ }
++ return result;
++}
++bool CMrimProto::WriteDeleteQueue(const std::string& key,const std::set<std::string>& queue){
++ if(key.empty())return false;
++ std::string data;for(const auto& email:queue){data+=email;data+='\n';}
++ // Write even the empty queue so the return code also reports storage errors.
++ return db_set_s(0,m_szModuleName,key.c_str(),data.c_str())==0;
++}
++void CMrimProto::ResetRosterTracking(const std::string& key){
++ mir_cslock lock(m_csRoster);m_rosterQueueKey=key;m_rosterReady=false;
++ m_serverRoster.clear();m_rosterAdds.clear();m_rosterDeletes.clear();m_deletedThisSession.clear();m_removedOnServer.clear();
++}
++// Called with m_csRoster held. Do not retry a rejected request on a timer:
++// its ID may have changed. The next complete roster supplies fresh IDs.
++void CMrimProto::SendQueuedDelete(const std::string& email){
++ if(!m_rosterReady||m_stop||m_rosterQueueKey.empty())return;
++ for(const auto& item:m_rosterDeletes)if(item.second==email)return;
++ auto it=m_serverRoster.find(email);if(it==m_serverRoster.end())return;
++ const uint32_t seq=++m_seq;
++ try{
++  const auto packet=pmlmrim::makeRemoveContact(seq,it->second,m_chatEnabled?20:15);
++  m_rosterDeletes[seq]=email;
++  if(SendPacket(packet)){debugLogA("MRIM DELETE sent seq=%u id=%u",seq,it->second.id);return;}
++ }catch(const std::exception& e){debugLogA("MRIM DELETE cannot encode: %s",e.what());}
++ m_rosterDeletes.erase(seq);debugLogA("MRIM DELETE send failed; queued for reconnect");
++}
++bool CMrimProto::OnContactDeleted(MCONTACT c,uint32_t flags){
++ // Do not echo a server-originated deletion, and leave conference handling alone.
++ if((flags&CDF_FROM_SERVER)||getByte(c,"ChatRoom",0))return true;
++ auto address=getMStringA(c,"Email");if(address.IsEmpty())address=getMStringA(c,"e-mail");
++ const auto email=RosterKey(address.c_str());
++ if(email.empty()||email.find('@')==std::string::npos||email.find_first_of("\r\n")!=std::string::npos||pmlmrim::isChatAddress(email))return true;
++ mir_cslock lock(m_csRoster);
++ const auto key=DeleteQueueKey();if(key.empty()){debugLogA("MRIM DELETE: account identity unavailable");return false;}
++ // The standard local delete (flags=0) must also remove permanent MRIM buddies.
++ // Ignore automatic cleanup of temporary, non-roster contacts.
++ if(!(flags&CDF_DEL_CONTACT)&&!Contact::OnList(c)&&m_serverRoster.count(email)==0)return true;
++ if(m_deletedThisSession.count(email)||m_removedOnServer.count(email))return true;
++ auto queue=ReadDeleteQueue(key);queue.insert(email);
++ if(!WriteDeleteQueue(key,queue)){debugLogA("MRIM DELETE could not persist queue");return false;}
++ if(key==m_rosterQueueKey)SendQueuedDelete(email);
++ return true;
++}
++void CMrimProto::TrackRoster(const std::vector<pmlmrim::RosterContact>& contacts){
++ mir_cslock lock(m_csRoster);
++ m_serverRoster.clear();m_removedOnServer.clear();
++ for(const auto& entry:contacts){
++  const auto email=RosterKey(entry.email);
++  if(entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)m_removedOnServer.insert(email);
++  else m_serverRoster[email]=entry;
++ }
++ // A live row wins over an older removed row for the same address.
++ for(const auto& item:m_serverRoster)m_removedOnServer.erase(item.first);
++ m_rosterReady=true;
++ if(m_rosterQueueKey.empty())return;
++ auto queue=ReadDeleteQueue(m_rosterQueueKey);auto updated=queue;
++ for(const auto& email:queue){
++  if(m_serverRoster.count(email)){SendQueuedDelete(email);continue;}
++  bool outstanding=false;
++  for(const auto& add:m_rosterAdds)if(add.second==email)outstanding=true;
++  for(const auto& del:m_rosterDeletes)if(del.second==email)outstanding=true;
++  if(!outstanding){updated.erase(email);m_deletedThisSession.insert(email);}
++ }
++ if(updated!=queue)WriteDeleteQueue(m_rosterQueueKey,updated);
++}
++bool CMrimProto::SuppressRosterContact(const std::string& address){
++ mir_cslock lock(m_csRoster);const auto email=RosterKey(address);
++ return m_removedOnServer.count(email)||m_deletedThisSession.count(email)||ReadDeleteQueue(m_rosterQueueKey).count(email);
++}
++void CMrimProto::HandleRosterAddAck(const pmlmrim::Packet& p){
++ mir_cslock lock(m_csRoster);auto it=m_rosterAdds.find(p.sequence);if(it==m_rosterAdds.end())return;
++ const auto ack=pmlmrim::parseContactAck(p);
++ const auto email=it->second;m_rosterAdds.erase(it);
++ if(ack.status==0&&ack.id>=20&&ack.id!=0xffffffffu){
++  pmlmrim::RosterContact entry;entry.email=email;entry.nickname=email;entry.id=ack.id;
++  m_serverRoster[email]=entry;m_removedOnServer.erase(email);
++  if(ReadDeleteQueue(m_rosterQueueKey).count(email))SendQueuedDelete(email);
++ }
++ debugLogA("MRIM ADD ack seq=%u status=%u id=%u",p.sequence,ack.status,ack.id);
++}
++void CMrimProto::HandleRosterDeleteAck(const pmlmrim::Packet& p){
++ mir_cslock lock(m_csRoster);auto it=m_rosterDeletes.find(p.sequence);if(it==m_rosterDeletes.end())return;
++ const auto ack=pmlmrim::parseContactAck(p);const auto email=it->second;m_rosterDeletes.erase(it);
++ if(ack.status==0){
++  m_serverRoster.erase(email);m_deletedThisSession.insert(email);
++  auto queue=ReadDeleteQueue(m_rosterQueueKey);queue.erase(email);WriteDeleteQueue(m_rosterQueueKey,queue);
++ }else debugLogA("MRIM DELETE rejected; will retry using next roster");
++ debugLogA("MRIM DELETE ack seq=%u status=%u",p.sequence,ack.status);
++}
++MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){
++ if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;
++ if(flags&PALF_TEMPORARY)return EnsureContact(email);
++ const auto address=RosterKey(email.c_str());
++ mir_cslock lock(m_csRoster);
++ for(const auto& del:m_rosterDeletes)if(del.second==address){debugLogA("MRIM ADD: removal awaiting ACK; retry after reconnect or ACK");return 0;}
++ const auto key=DeleteQueueKey();auto queue=ReadDeleteQueue(key);
++ if(queue.erase(address)&&!WriteDeleteQueue(key,queue))return 0;
++ m_deletedThisSession.erase(address);m_removedOnServer.erase(address);
++ auto c=EnsureContact(email);if(c){Contact::PutOnList(c);Contact::Hide(c,false);
++  if(m_online&&!m_stop){const auto seq=++m_seq;m_rosterAdds[seq]=address;
++   if(!SendPacket(pmlmrim::makeAddContact(seq,email.c_str())))m_rosterAdds.erase(seq);
++  }
++ }return c;
++}
+ bool CMrimProto::SendPacket(const pmlmrim::Bytes& data){mir_cslock l(m_csSend);if(!m_hConn)return false;size_t pos=0;while(pos<data.size()){int n=Netlib_Send(m_hConn,(const char*)data.data()+pos,(int)(data.size()-pos),0);if(n<=0)return false;pos+=n;}return true;}
+ int CMrimProto::SetStatus(int s){int old=m_iStatus;m_iDesiredStatus=s;if(s==ID_STATUS_OFFLINE){Shutdown();m_iStatus=ID_STATUS_OFFLINE;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
+  if(m_online){m_iStatus=s;const CMStringA requestedUri = getMStringA("XStatusRequestedUri");
+--- a/x64/0.96.8/protocols/PMLMRIM/src/proto.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/proto.h
+@@ -73,6 +73,21 @@
+  void __cdecl ProfileRequestThread(void*);
+  bool SendPacket(const pmlmrim::Bytes&);
+  void HandlePacket(const pmlmrim::Packet&);
++ mir_cs m_csRoster;
++ bool m_rosterReady=false;
++ std::string m_rosterQueueKey;
++ std::map<std::string,pmlmrim::RosterContact> m_serverRoster;
++ std::map<uint32_t,std::string> m_rosterAdds,m_rosterDeletes;
++ std::set<std::string> m_deletedThisSession,m_removedOnServer;
++ std::string DeleteQueueKey();
++ std::set<std::string> ReadDeleteQueue(const std::string&);
++ bool WriteDeleteQueue(const std::string&,const std::set<std::string>&);
++ void ResetRosterTracking(const std::string& = {});
++ void TrackRoster(const std::vector<pmlmrim::RosterContact>&);
++ bool SuppressRosterContact(const std::string&);
++ void SendQueuedDelete(const std::string&);
++ void HandleRosterAddAck(const pmlmrim::Packet&);
++ void HandleRosterDeleteAck(const pmlmrim::Packet&);
+  MCONTACT FindContact(const char*);
+  MCONTACT EnsureContact(const char*);
+  int ToMirandaStatus(uint32_t);
+@@ -86,6 +101,7 @@
+  CMOption<wchar_t*> m_avatarServer;
+  CMOption<int> m_avatarPort;
+  MCONTACT AddToList(int,PROTOSEARCHRESULT*) override;
++ bool OnContactDeleted(MCONTACT,uint32_t flags) override;
+  HANDLE SearchBasic(const wchar_t*) override;
+  HANDLE SearchByEmail(const wchar_t*) override;
+  INT_PTR GetCaps(int,MCONTACT = 0) override;
+--- a/x64/0.96.8/protocols/PMLMRIM/src/server.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/server.cpp
+@@ -36,7 +36,7 @@
+   HandleFileOfferAck(pmlmrim::parseFileOfferAck(p));
+   return;
+  }
+- if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
++ if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");ResetRosterTracking(DeleteQueueKey());auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
+  const auto title=getMStringA("XStatusRequestedTitle");
+  const auto message=getMStringA("XStatusRequestedMessage");
+  const bool extended = !uri.IsEmpty() && MrimIsSupportedXStatus(uri.c_str());
+@@ -49,7 +49,9 @@
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+   auto contacts=pmlmrim::parseRoster(p);unsigned count=0;debugLogA("MRIM roster: parsed=%u body=%u command=0x%04X",(unsigned)contacts.size(),(unsigned)p.body.size(),p.command);
++  TrackRoster(contacts);
+   for(const auto& entry:contacts){
++   if((entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)||SuppressRosterContact(entry.email))continue;
+    if(m_chatEnabled && pmlmrim::isChatAddress(entry.email)){if(!(entry.flags&1u))EnsureChat(entry.email,entry.nickname);continue;}
+    MCONTACT c=EnsureContact(entry.email.c_str());if(!c)continue;
+    if(entry.hasServerFlags)setByte(c,"Auth",(entry.serverFlags&1u)?1:0);
+@@ -167,7 +169,9 @@
+   ProtoBroadcastAsync(c,ACKTYPE_GETINFO,ACKRESULT_SUCCESS,(HANDLE)1,0);
+   return;
+  }
++ if(p.command==pmlmrim::MODIFY_CONTACT_ACK){HandleRosterDeleteAck(p);return;}
+  if(p.command==pmlmrim::ADD_CONTACT_ACK){
++  HandleRosterAddAck(p);
+   std::string title,join;{mir_cslock l(m_csPending);auto it=m_chatCreates.find(p.sequence);if(it!=m_chatCreates.end()){title=it->second;m_chatCreates.erase(it);}auto j=m_chatJoins.find(p.sequence);if(j!=m_chatJoins.end()){join=j->second;m_chatJoins.erase(j);}}
+   if(!join.empty()&&p.body.size()>=8&&p.body[0]==0&&p.body[1]==0&&p.body[2]==0&&p.body[3]==0){EnsureChat(join);}
+   if(!title.empty()){auto room=pmlmrim::parseChatAddAck(p);if(!room.empty())EnsureChat(room,title);else debugLogA("MRIM conference creation rejected seq=%u",p.sequence);}
+@@ -175,6 +179,7 @@
+  if(p.command==pmlmrim::USER_STATUS){
+   const auto s=pmlmrim::parseStatusUpdate(p);
+   if(m_chatEnabled && pmlmrim::isChatAddress(s.email))return;
++  if(SuppressRosterContact(s.email))return;
+   auto c=EnsureContact(s.email.c_str());
+   if(c){
+    setWord(c,"Status",ToMirandaStatus(s.status));
+@@ -314,6 +319,7 @@
+  }
+ }
+ void CMrimProto::ServerThread(void*){
++ ResetRosterTracking();
+  m_chatEnabled=getByte("EnableConferences",0)!=0;
+  T2Utf host(m_server);int port=m_port;if(port<1||port>65535)port=2042;
+  HNETLIBCONN conn=Netlib_OpenConnection(m_hNetlibUser,host,port,20);
+@@ -366,6 +372,7 @@
+   for (HANDLE handle : interrupted)
+    ProtoBroadcastAck(0,ACKTYPE_SEARCH,ACKRESULT_FAILED,handle,0);
+  }
++ ResetRosterTracking();
+  m_online=false;Chat_Control(m_szModuleName,SESSION_OFFLINE);int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
+  for (auto &c : AccContacts()) { if(getByte(c,"ChatRoom",0))continue;setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
+  if(old!=ID_STATUS_OFFLINE)ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);
+--- /dev/null
++++ b/x64/0.96.8/protocols/PMLMRIM/tests/roster_delete_test.cpp
+@@ -0,0 +1,21 @@
++#include "mrim_session.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static void row(Bytes& body,uint32_t flags,const std::string& email,const std::string& nick,const std::string& phone){
++ put32(body,flags);put32(body,3);putString(body,email);putString(body,nick);put32(body,1);put32(body,0);putString(body,phone);
++}
++int main(){
++ Packet roster;roster.command=CONTACT_LIST2;put32(roster.body,0);put32(roster.body,1);putString(roster.body,"us");putString(roster.body,"uussuus");put32(roster.body,2);putString(roster.body,"General");
++ row(roster.body,0,"one@example.org","One","");row(roster.body,0,"phone","Phone","123");row(roster.body,1,"gone@example.org","Gone","");row(roster.body,8,"last@example.org","Last","555");
++ auto contacts=parseRoster(roster);assert(contacts.size()==3);assert(contacts[0].id==20&&contacts[1].id==22&&contacts[2].id==23);assert(contacts[1].flags&CONTACT_FLAG_REMOVED);assert(contacts[2].phones=="555"&&contacts[2].group==3);
++ Packet got;auto raw=makeRemoveContact(91,contacts[2]);assert(decodeOne(raw,got)&&raw.empty());assert(got.command==0x101b&&got.sequence==91&&got.minor==15);
++ Bytes expected;put32(expected,23);put32(expected,9);put32(expected,3);putString(expected,"last@example.org");putString(expected,"Last");putString(expected,"555");assert(got.body==expected);
++ auto unicode=contacts[2];unicode.flags=0x200;unicode.nickname=u8"Тест";raw=makeRemoveContact(92,unicode,20);assert(decodeOne(raw,got)&&got.minor==20);expected.clear();put32(expected,23);put32(expected,0x201);put32(expected,3);putString(expected,"last@example.org");putString(expected,std::string("\x22\x04\x35\x04\x41\x04\x42\x04",8));putString(expected,"555");assert(got.body==expected);
++ bool bad=false;try{auto c=contacts[2];c.id=0;makeRemoveContact(1,c);}catch(const std::exception&){bad=true;}assert(bad);
++ Packet ack;ack.command=ADD_CONTACT_ACK;put32(ack.body,0);put32(ack.body,44);auto a=parseContactAck(ack);assert(a.status==0&&a.id==44);ack.body.resize(4);assert(parseContactAck(ack).id==0xffffffffu);ack.command=MODIFY_CONTACT_ACK;assert(parseContactAck(ack).status==0);ack.body[0]=4;assert(parseContactAck(ack).status==4);ack.body.resize(3);bad=false;try{parseContactAck(ack);}catch(const std::exception&){bad=true;}assert(bad);
++ Packet old;old.command=CONTACT_LIST_ACK;put32(old.body,0);put32(old.body,0xA00+3*0x100);old.body.resize(8+0xA00,0);
++ for(auto s:{std::string("00000000 00000000 one@example.org 03One"),std::string("invalid"),std::string("00000000 00000001 last@example.org 04Last")}){s.resize(0x100,' ');old.body.insert(old.body.end(),s.begin(),s.end());}
++ contacts=parseRoster(old);assert(contacts.size()==2&&contacts[0].id==20&&contacts[1].id==22&&contacts[1].group==1);
++ std::cout<<"Roster delete codec: passed\n";
++}

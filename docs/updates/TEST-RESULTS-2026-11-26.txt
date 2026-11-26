@@ -1,0 +1,40 @@
+Linux g++ C++17, native host, not Windows or Win32 runtime.
+PASS x64/0.96.7/protocols/PMLMRIM: blog_text_test.cpp
+PASS x64/0.96.7/protocols/PMLMRIM: chat_codec_test.cpp
+PASS x64/0.96.7/protocols/PMLMRIM: file_codec_test.cpp
+PASS x64/0.96.7/protocols/PMLMRIM: file_session_test.cpp
+PASS x64/0.96.7/protocols/PMLMRIM: file_socket_posix_test.cpp
+PASS x64/0.96.7/protocols/PMLMRIM: file_stream_test.cpp
+PASS x64/0.96.7/protocols/PMLMRIM: file_transport_test.cpp
+PASS x64/0.96.7/protocols/PMLMRIM: roster_delete_test.cpp
+PASS x64/0.96.8/protocols/PMLMRIM: blog_text_test.cpp
+PASS x64/0.96.8/protocols/PMLMRIM: chat_codec_test.cpp
+PASS x64/0.96.8/protocols/PMLMRIM: file_codec_test.cpp
+PASS x64/0.96.8/protocols/PMLMRIM: file_session_test.cpp
+PASS x64/0.96.8/protocols/PMLMRIM: file_socket_posix_test.cpp
+PASS x64/0.96.8/protocols/PMLMRIM: file_stream_test.cpp
+PASS x64/0.96.8/protocols/PMLMRIM: file_transport_test.cpp
+PASS x64/0.96.8/protocols/PMLMRIM: roster_delete_test.cpp
+PASS windows-xp-x86/0.96.7/protocols/PMLMRIM: blog_text_test.cpp
+PASS windows-xp-x86/0.96.7/protocols/PMLMRIM: chat_codec_test.cpp
+PASS windows-xp-x86/0.96.7/protocols/PMLMRIM: file_codec_test.cpp
+PASS windows-xp-x86/0.96.7/protocols/PMLMRIM: file_session_test.cpp
+PASS windows-xp-x86/0.96.7/protocols/PMLMRIM: file_socket_posix_test.cpp
+PASS windows-xp-x86/0.96.7/protocols/PMLMRIM: file_stream_test.cpp
+PASS windows-xp-x86/0.96.7/protocols/PMLMRIM: file_transport_test.cpp
+PASS windows-xp-x86/0.96.7/protocols/PMLMRIM: roster_delete_test.cpp
+PASS windows-xp-x86/0.96.8/protocols/PMLMRIM: blog_text_test.cpp
+PASS windows-xp-x86/0.96.8/protocols/PMLMRIM: chat_codec_test.cpp
+PASS windows-xp-x86/0.96.8/protocols/PMLMRIM: file_codec_test.cpp
+PASS windows-xp-x86/0.96.8/protocols/PMLMRIM: file_session_test.cpp
+PASS windows-xp-x86/0.96.8/protocols/PMLMRIM: file_socket_posix_test.cpp
+PASS windows-xp-x86/0.96.8/protocols/PMLMRIM: file_stream_test.cpp
+PASS windows-xp-x86/0.96.8/protocols/PMLMRIM: file_transport_test.cpp
+PASS windows-xp-x86/0.96.8/protocols/PMLMRIM: roster_delete_test.cpp
+x64/0.96.7: old API passed
+x64/0.96.7: new API passed
+windows-xp-x86/0.96.7: old API passed
+windows-xp-x86/0.96.7: new API passed
+
+
+CONTACT_API_EXIT 0

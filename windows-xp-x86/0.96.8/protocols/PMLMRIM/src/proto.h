@@ -49,7 +49,23 @@ class CMrimProto : public PROTO<CMrimProto>
  struct PendingSearch { HANDLE handle; std::wstring email; DWORD started; };
  std::map<uint32_t, PendingSearch> m_pendingSearches;
 
+ bool m_chatEnabled=false; // fixed at connection start
+ HGENMENU m_hRetryAuthMenu=nullptr, m_hCreateChatMenu=nullptr, m_hJoinChatMenu=nullptr;
+ SESSION_INFO* EnsureChat(const std::string&,const std::string& = {},bool request=true);
+ void HandleChat(const pmlmrim::IncomingMessage&);
+ int __cdecl OnChatEvent(WPARAM,LPARAM);
+ int __cdecl OnPreBuildContactMenu(WPARAM,LPARAM);
+ INT_PTR __cdecl OnRetryAuth(WPARAM,LPARAM);
+ INT_PTR __cdecl OnCreateChat(WPARAM,LPARAM);
+ INT_PTR __cdecl OnJoinChat(WPARAM,LPARAM);
+ std::map<uint32_t,std::string> m_chatCreates, m_chatJoins;
  HGENMENU m_hXStatusMenu = nullptr;
+ HGENMENU m_hMicroblogMenu = nullptr;
+ INT_PTR __cdecl OnPublishMicroblog(WPARAM, LPARAM);
+ INT_PTR __cdecl OnShowMicroblogs(WPARAM, LPARAM);
+ struct MicroblogEntry { std::string sender; std::wstring text; uint64_t id; uint32_t when; };
+ mir_cs m_csBlog;
+ std::vector<MicroblogEntry> m_microblogEntries;
  std::wstring m_xStatusMenuLabel;
  void EnsureXStatusMenu();
  void ApplyXStatusIcon(MCONTACT);
@@ -66,6 +82,21 @@ private:
  void __cdecl ProfileRequestThread(void*);
  bool SendPacket(const pmlmrim::Bytes&);
  void HandlePacket(const pmlmrim::Packet&);
+ mir_cs m_csRoster;
+ bool m_rosterReady=false;
+ std::string m_rosterQueueKey;
+ std::map<std::string,pmlmrim::RosterContact> m_serverRoster;
+ std::map<uint32_t,std::string> m_rosterAdds,m_rosterDeletes;
+ std::set<std::string> m_deletedThisSession,m_removedOnServer;
+ std::string DeleteQueueKey();
+ std::set<std::string> ReadDeleteQueue(const std::string&);
+ bool WriteDeleteQueue(const std::string&,const std::set<std::string>&);
+ void ResetRosterTracking(const std::string& = {});
+ void TrackRoster(const std::vector<pmlmrim::RosterContact>&);
+ bool SuppressRosterContact(const std::string&);
+ void SendQueuedDelete(const std::string&);
+ void HandleRosterAddAck(const pmlmrim::Packet&);
+ void HandleRosterDeleteAck(const pmlmrim::Packet&);
  MCONTACT FindContact(const char*);
  MCONTACT EnsureContact(const char*);
  int ToMirandaStatus(uint32_t);
@@ -79,6 +110,7 @@ public:
  CMOption<wchar_t*> m_avatarServer;
  CMOption<int> m_avatarPort;
  MCONTACT AddToList(int,PROTOSEARCHRESULT*) override;
+ bool OnContactDeleted(MCONTACT,uint32_t flags) override;
  HANDLE SearchBasic(const wchar_t*) override;
  HANDLE SearchByEmail(const wchar_t*) override;
  INT_PTR GetCaps(int,MCONTACT = 0) override;

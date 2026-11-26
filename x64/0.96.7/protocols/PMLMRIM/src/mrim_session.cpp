@@ -33,8 +33,7 @@ std::string utf8ToUtf16le(const std::string& s){
  return out;
 }
 }
-// MRIM 1.13 uses CP1251 for UNICODE_STRING unless UTF16CAPABLE was negotiated.
-// This client does not negotiate UTF16CAPABLE, so UTF-16LE would corrupt Cyrillic.
+// Legacy MRIM strings use CP1251. User text is decoded separately below.
 std::string mrimTextToUtf8(const std::string& raw) {
 #ifdef _WIN32
  if(raw.empty()) return {};
@@ -45,11 +44,12 @@ std::string mrimTextToUtf8(const std::string& raw) {
  std::string out(len,'\0'); WideCharToMultiByte(CP_UTF8,0,wide.data(),n,&out[0],len,nullptr,nullptr);
  return out;
 #else
- return raw; // Windows Miranda build uses Win32 conversion above.
+ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
+ std::string le; for(unsigned char c:raw){uint16_t u=c<128?c:cp1251[c-128];le.push_back(char(u));le.push_back(char(u>>8));}
+ return utf16leToUtf8(le);
 #endif
 }
-// Optional UTF-16LE conversion helper. Do not use for extended statuses
-// unless UTF16CAPABLE was negotiated; this client currently uses CP1251.
+// UTF-16LE encoding for the explicitly selected modern MRIM mode.
 std::string utf8ToMrimUnicode(const std::string& text) {
 #ifdef _WIN32
  if (text.empty()) return {};
@@ -61,7 +61,7 @@ std::string utf8ToMrimUnicode(const std::string& text) {
  for (int i=0;i<n;++i) {result[size_t(i)*2]=char(wide[i]&0xff);result[size_t(i)*2+1]=char(wide[i]>>8);}
  return result;
 #else
- return text;
+ return utf8ToUtf16le(text);
 #endif
 }
 std::string utf8ToMrimText(const std::string& text) {
@@ -80,9 +80,57 @@ std::string utf8ToMrimText(const std::string& text) {
   throw std::runtime_error("CP1251 conversion failed");
  return out;
 #else
- return text;
+ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
+ auto le=utf8ToUtf16le(text);std::string result;
+ for(size_t i=0;i<le.size();i+=2){uint16_t u=uint8_t(le[i])|(uint16_t(uint8_t(le[i+1]))<<8);if(u<128){result.push_back(char(u));continue;}size_t k=0;while(k<128 && (cp1251[k]!=u || u==0xfffd))++k;if(k==128)throw std::runtime_error("text not representable in CP1251");result.push_back(char(k+128));}
+ return result;
 #endif
 }
+// For servers mixing legacy and modern clients, only override legacy encoding
+// when the byte pattern is strongly indicative of UTF-16LE (ASCII/Cyrillic).
+// A genuine CP1251 string must not be interpreted as UTF-16 just because its length is even.
+static bool looksLikeUtf16(const std::string& raw) {
+ if(raw.empty() || raw.size()%2) return false;
+ size_t strong=0;
+ for(size_t i=0;i<raw.size();i+=2){
+  unsigned lo=uint8_t(raw[i]), hi=uint8_t(raw[i+1]);
+  if(hi==0 && (lo>=0x20 || lo==9 || lo==10 || lo==13)) ++strong;
+  else if(hi==4 && lo>=0x01 && lo<=0xFF) ++strong;
+  else if(hi>=0xd8 && hi<=0xdb && i+3<raw.size() && uint8_t(raw[i+3])>=0xdc && uint8_t(raw[i+3])<=0xdf) return true;
+  else if(hi==0 && lo==0 && i+2==raw.size()) ++strong;
+ }
+ return strong!=0 && strong >= (raw.size()/2+1)/2;
+}
+static std::string decodeUtf16Text(std::string raw) {
+ // Some legacy bridges include a final NUL in a length-prefixed string.
+ while(raw.size()>=2 && raw[raw.size()-1]==0 && raw[raw.size()-2]==0) raw.resize(raw.size()-2);
+ auto text=utf16leToUtf8(raw);
+ for(unsigned char ch:text) if(ch<0x20 && ch!=9 && ch!=10 && ch!=13)
+  throw std::runtime_error("control byte in MRIM Unicode text");
+ return text;
+}
+static std::string decodeUserText(const std::string& raw, uint16_t minor, bool explicitUnicode=false, bool explicitLegacy=false) {
+ if(raw.empty()) return {};
+ if(explicitLegacy) return mrimTextToUtf8(raw);
+ if(explicitUnicode) return decodeUtf16Text(raw);
+ if(looksLikeUtf16(raw)) {try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* unmarked legacy text */ }}
+ // Modern unflagged fields normally use UTF-16LE. Preserve common
+ // unmarked CP1251/ASCII from legacy bridges, rather than turning pairs of
+ // printable bytes into unrelated Unicode characters. Ambiguous byte pairs
+ // cannot be resolved perfectly without an encoding flag.
+ bool legacyText=true;
+ for(unsigned char ch:raw) {
+  if(ch==9 || ch==10 || ch==13 || (ch>=0x20 && ch<0x7f) || ch>=0xc0 || ch==0xa8 || ch==0xb8) continue;
+  legacyText=false;break;
+ }
+ if(minor>=16 && !legacyText && raw.size()%2==0) {
+  try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* invalid guess */ }
+ }
+ // A single trailing legacy C string terminator is not part of the message.
+ if(!raw.empty() && raw.back()==0) return mrimTextToUtf8(raw.substr(0,raw.size()-1));
+ return mrimTextToUtf8(raw);
+}
+
 HelloAck parseHelloAck(const Packet& p){if(p.command!=HELLO_ACK)throw std::runtime_error("expected HELLO_ACK");size_t i=0;return {u32(p.body,i)};}
 StatusUpdate parseStatusUpdate(const Packet& p){
  if(p.command!=USER_STATUS)throw std::runtime_error("expected USER_STATUS");
@@ -97,7 +145,7 @@ StatusUpdate parseStatusUpdate(const Packet& p){
    const std::string description=str(p.body,i);
    std::string email=str(p.body,i);
    if(email.find('@')==std::string::npos)throw std::runtime_error("invalid extended presence address");
-   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=mrimTextToUtf8(title); s.xstatusDescription=mrimTextToUtf8(description);
+   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=decodeUserText(title,p.minor); s.xstatusDescription=decodeUserText(description,p.minor);
    // The capabilities field on known MRIM servers is a uint32, but
    // some implementations wrap those four bytes in an LPS. Accept both.
    if(i<p.body.size()) {
@@ -122,14 +170,60 @@ StatusUpdate parseStatusUpdate(const Packet& p){
  if(s.email.find('@')==std::string::npos)throw std::runtime_error("invalid presence address");
  return s;
 }
+bool isChatAddress(const std::string& address) {
+ const std::string suffix="@chat.agent";
+ if(address.size()<=suffix.size()) return false;
+ for(size_t j=0;j<suffix.size();++j){unsigned char c=address[address.size()-suffix.size()+j]; if(c>='A'&&c<='Z')c+=32; if(c!=suffix[j])return false;}
+ return address.find('@')==address.size()-suffix.size();
+}
+MultiChat parseMultiChat(const std::string& raw) {
+ Bytes b(raw.begin(),raw.end()); size_t i=0; MultiChat c; c.type=u32(b,i);
+ const auto name=str(b,i); c.name=utf16leToUtf8(name);
+ auto members=[&](){const auto list=str(b,i);Bytes buf(list.begin(),list.end());size_t j=0;const auto n=u32(buf,j);if(n>10000||n>(buf.size()-j)/4)throw std::runtime_error("invalid multichat member count");for(uint32_t k=0;k<n;++k)c.members.push_back(str(buf,j));if(j!=buf.size())throw std::runtime_error("trailing multichat member data");};
+ switch(c.type){
+ case MC_MESSAGE: case MC_ATTACHED: case MC_DETACHED: case MC_INVITE: c.actor=str(b,i);break;
+ case MC_MEMBERS: members(); if(i<b.size())c.owner=str(b,i);break;
+ case MC_ADD_MEMBERS: c.actor=str(b,i);members();break;
+ case MC_DESTROYED: break;
+ default: break; // Future control types never become private messages.
+ }
+ return c;
+}
+Bytes makeChatMembersRequest(uint32_t seq,const std::string& room){
+ if(!isChatAddress(room))throw std::runtime_error("invalid chat address");
+ Packet p;p.minor=20;p.sequence=seq;p.command=MESSAGE;put32(p.body,MULTICHAT_FLAG);putString(p.body,room);putString(p.body,"");putString(p.body,"");
+ Bytes data;put32(data,MC_GET_MEMBERS);putString(p.body,std::string(data.begin(),data.end()));return encode(p);
+}
+Bytes makeChatAttach(uint32_t seq,const std::string& room,const std::string& title,const std::vector<std::string>& members){
+ if(!room.empty()&&!isChatAddress(room))throw std::runtime_error("invalid chat address");
+ if(members.size()>10000)throw std::runtime_error("too many members");
+ Packet p;p.minor=20;p.sequence=seq;p.command=ADD_CONTACT;
+ put32(p.body,0x280u);put32(p.body,0);putString(p.body,room);putString(p.body,utf8ToUtf16le(title));putString(p.body,"");putString(p.body,"");put32(p.body,room.empty()?0:2);
+ Bytes list;put32(list,(uint32_t)members.size());for(const auto& m:members)putString(list,m);Bytes data;putString(data,std::string(list.begin(),list.end()));putString(p.body,std::string(data.begin(),data.end()));return encode(p);
+}
+std::string parseChatAddAck(const Packet& p){if(p.command!=ADD_CONTACT_ACK)throw std::runtime_error("expected add ack");size_t i=0;auto status=u32(p.body,i);u32(p.body,i);if(status||i==p.body.size())return {};auto room=str(p.body,i);return isChatAddress(room)?room:std::string();}
+std::string decodeAuthReason(const std::string& text,bool unicode){
+ try {
+  static const std::string alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  Bytes b; uint32_t bits=0;int count=0;bool padding=false;
+  for(char c:text){if(c==' '||c=='\r'||c=='\n'||c=='\t')continue;if(c=='='){padding=true;continue;}auto at=alphabet.find(c);if(padding||at==std::string::npos)return text;bits=(bits<<6)|uint32_t(at);count+=6;if(count>=8){count-=8;b.push_back(uint8_t(bits>>count));}}
+  size_t i=0;if(u32(b,i)!=2)return text;str(b,i);const auto reason=str(b,i);if(i!=b.size())return text;
+  return unicode?utf16leToUtf8(reason):mrimTextToUtf8(reason);
+ }catch(const std::exception&){return text;}
+}
 IncomingMessage parseIncomingMessage(const Packet& p){if(p.command!=MESSAGE_ACK)throw std::runtime_error("expected MESSAGE_ACK");size_t i=0;IncomingMessage m;m.id=u32(p.body,i);m.flags=u32(p.body,i);m.sender=str(p.body,i);
  std::string rawText=str(p.body,i);
  m.rawTextBytes=rawText.size();
  // MRIM v1.16 flag: some peers send UTF-16LE even if our own login uses CP1251.
  // The Unicode message flag applies to the message body, not to sender or RTF.
- m.text=(m.flags&0x00100000u)?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
+ // Authorization payloads are normally ASCII Base64, not UTF-16 text.
+ const bool legacy=(m.flags&0x00200000u)!=0;
+ const bool unicode=(m.flags&0x00100000u)!=0 || (p.minor>=20 && isChatAddress(m.sender));
+ m.text=decodeUserText(rawText,p.minor,unicode && !(m.flags&8u),legacy);
  std::string rawRtf=str(p.body,i);
  m.rawRtfBytes=rawRtf.size();
+ if(m.flags&8u){auto reason=decodeAuthReason(m.text,p.minor>=17 && !(m.flags&0x00200000u));if(reason==m.text && !rawRtf.empty()) {auto decoded=decodeAuthReason(rawRtf,p.minor>=17 && !(m.flags&0x00200000u));if(decoded!=rawRtf)reason=decoded;}m.text=reason;}
+ if((m.flags&MULTICHAT_FLAG) || (p.minor>=20 && isChatAddress(m.sender) && i<p.body.size())){m.chat=parseMultiChat(str(p.body,i));m.hasChat=true;}
  return m;}
 std::string parseLoginRejection(const Packet& p){if(p.command!=LOGIN_REJ)throw std::runtime_error("expected LOGIN_REJ");size_t i=0;return str(p.body,i);}
 Bytes makeTextMessage(uint32_t seq,const std::string& recipient,const std::string& text, bool preferUtf16){
@@ -155,7 +249,7 @@ Bytes makeTextMessage(uint32_t seq,const std::string& recipient,const std::strin
 }
 
 namespace pmlmrim {
-Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; put32(p.body,messageId); putString(p.body,sender); return encode(p); }
+Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender, bool standard) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; if(standard){p.minor=20;putString(p.body,sender);put32(p.body,messageId);}else{put32(p.body,messageId);putString(p.body,sender);}return encode(p); }
 }
 
 namespace pmlmrim {
@@ -194,6 +288,7 @@ std::vector<RosterContact> parseRoster(const Packet& p) {
    const std::string flags=token(),group=token(),address=token();
    if(address.empty()||address.find('@')==std::string::npos)continue;
    RosterContact c;
+   c.id=20u+static_cast<uint32_t>(rec);
    c.email=mrimTextToUtf8(address);
    try{c.flags=static_cast<uint32_t>(std::stoul(flags,nullptr,16));
        c.group=static_cast<uint32_t>(std::stoul(group,nullptr,16));}
@@ -227,17 +322,19 @@ std::vector<RosterContact> parseRoster(const Packet& p) {
   for(size_t k=0;k<mask.size();++k){
    if(mask[k]=='u'){
     const uint32_t value=u32(p.body,i);
-    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==5)contact->status=value;}
+    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
    }else if(mask[k]=='s'){
     const std::string value=str(p.body,i);
-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
+    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=decodeUserText(value,p.minor);else if(k==9)contact->xstatusDescription=decodeUserText(value,p.minor);}
    }else throw std::runtime_error("unsupported MRIM roster mask character");
   }
  };
  for(uint32_t j=0;j<groupCount;++j)readFields(groupMask,nullptr);
  std::vector<RosterContact> contacts;
+ uint32_t row=0;
  while(i<p.body.size()){
-  const size_t before=i; RosterContact c;readFields(contactMask,&c);
+  if(row>=100000)throw std::runtime_error("MRIM roster too large");
+  const size_t before=i; RosterContact c;c.id=20u+row++;readFields(contactMask,&c);
   if(i==before)throw std::runtime_error("zero-length MRIM roster record");
   // Keep every valid address, including contacts with server-side flags.
   // Hiding or filtering them is a UI policy, not a wire parser decision.
@@ -245,6 +342,21 @@ std::vector<RosterContact> parseRoster(const Packet& p) {
   if(contacts.size()>100000)throw std::runtime_error("MRIM roster too large");
  }
  return contacts;
+}
+Bytes makeRemoveContact(uint32_t seq,const RosterContact& c,uint16_t minor){
+ if(c.id<20||c.id==0xffffffffu||c.email.empty()||(c.flags&2u))throw std::runtime_error("invalid MRIM contact for removal");
+ Packet p;p.sequence=seq;p.command=MODIFY_CONTACT;p.minor=minor;
+ put32(p.body,c.id);put32(p.body,c.flags|CONTACT_FLAG_REMOVED);put32(p.body,c.group);
+ putString(p.body,utf8ToMrimText(c.email));
+ const auto name=c.nickname.empty()?c.email:c.nickname;
+ putString(p.body,(minor>=20&&(c.flags&0x200u))?utf8ToUtf16le(name):utf8ToMrimText(name));
+ putString(p.body,c.phones);return encode(p);
+}
+ContactAck parseContactAck(const Packet& p){
+ if(p.command!=ADD_CONTACT_ACK&&p.command!=MODIFY_CONTACT_ACK)throw std::runtime_error("not a contact ACK");
+ size_t i=0;ContactAck a;a.status=u32(p.body,i);
+ if(p.command==ADD_CONTACT_ACK&&p.body.size()-i>=4)a.id=u32(p.body,i);
+ return a;
 }
 Bytes makeAddContact(uint32_t seq,const std::string& email){
  Packet p;p.sequence=seq;p.command=ADD_CONTACT;
@@ -323,16 +435,16 @@ struct FileReader {
  void done() const {if(pos!=b.size()) throw std::runtime_error("trailing file transfer data");}
 };
 }
-Bytes makeFileOffer(uint32_t seq,const FileOffer& f) {
- Packet p; p.command=FILE_TRANSFER; p.sequence=seq;
+Bytes makeFileOffer(uint32_t seq,const FileOffer& f,uint16_t minor) {
+ Packet p; p.minor=minor; p.command=FILE_TRANSFER; p.sequence=seq;
  putString(p.body,f.peer); put32(p.body,f.id); put32(p.body,f.totalSize);
  Bytes details; putString(details,f.files); putString(details,f.extra); putString(details,f.addresses);
  if(details.size()>1048576) throw std::length_error("file transfer details too long");
  put32(p.body,static_cast<uint32_t>(details.size()));
  p.body.insert(p.body.end(),details.begin(),details.end()); return encode(p);
 }
-Bytes makeFileOfferAck(uint32_t seq,const FileOfferAck& a) {
- Packet p; p.command=FILE_TRANSFER_ACK; p.sequence=seq;
+Bytes makeFileOfferAck(uint32_t seq,const FileOfferAck& a,uint16_t minor) {
+ Packet p; p.minor=minor; p.command=FILE_TRANSFER_ACK; p.sequence=seq;
  put32(p.body,a.status); putString(p.body,a.peer); put32(p.body,a.id); putString(p.body,a.addresses);
  return encode(p);
 }

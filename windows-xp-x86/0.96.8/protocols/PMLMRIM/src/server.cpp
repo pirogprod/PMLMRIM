@@ -56,20 +56,34 @@ void CMrimProto::HandlePacket(const pmlmrim::Packet& p){
   HandleFileOfferAck(pmlmrim::parseFileOfferAck(p));
   return;
  }
- if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
+ if(p.command==pmlmrim::USER_BLOG_STATUS) {
+  const auto entry=pmlmrim::parseBlogUpdate(p);
+  debugLogA("MRIM microblog: USER_BLOG_STATUS received seq=%u units=%u",p.sequence,(unsigned)entry.text.size());
+  { mir_cslock lock(m_csBlog);
+    m_microblogEntries.push_back({entry.sender,entry.text,entry.postId,entry.timestamp});
+    if (m_microblogEntries.size()>25) m_microblogEntries.erase(m_microblogEntries.begin());
+  }
+  auto c=FindContact(entry.sender.c_str());
+  if(c) setWString(c,"LastMicroblog",entry.text.c_str());
+  return;
+ }
+ if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");ResetRosterTracking(DeleteQueueKey());auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
  const auto title=getMStringA("XStatusRequestedTitle");
  const auto message=getMStringA("XStatusRequestedMessage");
  const bool extended = !uri.IsEmpty() && MrimIsSupportedXStatus(uri.c_str());
  SendPacket(pmlmrim::makeLogin(++m_seq,email.c_str(),password.c_str(),
   extended ? 4u : ToMrimStatus(m_iDesiredStatus),
   extended ? uri.c_str() : "",
-  extended ? pmlmrim::utf8ToMrimText(title.c_str()) : std::string(),
-  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string()));return;}
+  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title.c_str()):pmlmrim::utf8ToMrimText(title.c_str())) : std::string(),
+  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(message.c_str()):pmlmrim::utf8ToMrimText(message.c_str())) : std::string(),m_chatEnabled?20:15));return;}
  if(p.command==pmlmrim::LOGIN_ACK){MrimX86Trace("LOGIN_ACK (not roster confirmation)");m_online=true;int old=m_iStatus;m_iStatus=m_iDesiredStatus;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return;}
  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
   MrimX86Trace("ROSTER parse BEFORE",p.command);auto contacts=pmlmrim::parseRoster(p);MrimX86Trace("ROSTER parsed",(unsigned)contacts.size());unsigned count=0;debugLogA("MRIM roster: parsed=%u body=%u command=0x%04X",(unsigned)contacts.size(),(unsigned)p.body.size(),p.command);
+  TrackRoster(contacts);
   for(const auto& entry:contacts){
+   if((entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)||SuppressRosterContact(entry.email))continue;
+   if(m_chatEnabled && pmlmrim::isChatAddress(entry.email)){if(!(entry.flags&1u))EnsureChat(entry.email,entry.nickname);continue;}
    MrimX86Trace("EnsureContact BEFORE");
    MCONTACT c=EnsureContact(entry.email.c_str());
    MrimX86Trace(c?"EnsureContact OK":"EnsureContact FAILED");
@@ -113,10 +127,16 @@ void CMrimProto::HandlePacket(const pmlmrim::Packet& p){
    } else {
     db_unset(c,m_szModuleName,"XStatusUri");
     db_unset(c,m_szModuleName,"XStatusName");
-    db_unset(c,m_szModuleName,"StatusMsg");
-     db_unset(c,m_szModuleName,"XStatusMsg");
-    db_unset(c,"CList","StatusMsg");
+    db_unset(c,m_szModuleName,"XStatusMsg");
+    // Plain presence text is independent of the X-status icon.
+    if (entry.status!=pmlmrim::OFFLINE && (!entry.xstatusDescription.empty() || !entry.xstatusTitle.empty())) {
+     const auto& ordinaryText=entry.xstatusDescription.empty()?entry.xstatusTitle:entry.xstatusDescription;
+     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
+     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
+     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
+    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
    }
+   ApplyXStatusIcon(c);
    if (oldIconStatus != getWord(c,"Status",ID_STATUS_OFFLINE) || oldIconActive != getByte(c,"XStatusActive",0) || mir_strcmp(oldIconUri.c_str(), getMStringA(c,"XStatusUri").c_str())) { MrimX86Trace("XICON dispatch (x86 isolated)"); ApplyXStatusIcon(c); }
    if(!entry.nickname.empty())setWString(c,"Nick",ptrW(mir_utf8decodeW(entry.nickname.c_str())));
    // x86 group fix: use a stable Unicode name and a group handle.
@@ -242,9 +262,17 @@ void CMrimProto::HandlePacket(const pmlmrim::Packet& p){
   ProtoBroadcastAsync(c,ACKTYPE_GETINFO,ACKRESULT_SUCCESS,(HANDLE)1,0);
   return;
  }
- if(p.command==pmlmrim::ADD_CONTACT_ACK){debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
+ if(p.command==pmlmrim::MODIFY_CONTACT_ACK){HandleRosterDeleteAck(p);return;}
+ if(p.command==pmlmrim::ADD_CONTACT_ACK){
+  HandleRosterAddAck(p);
+  std::string title,join;{mir_cslock l(m_csPending);auto it=m_chatCreates.find(p.sequence);if(it!=m_chatCreates.end()){title=it->second;m_chatCreates.erase(it);}auto j=m_chatJoins.find(p.sequence);if(j!=m_chatJoins.end()){join=j->second;m_chatJoins.erase(j);}}
+  if(!join.empty()&&p.body.size()>=8&&p.body[0]==0&&p.body[1]==0&&p.body[2]==0&&p.body[3]==0){EnsureChat(join);}
+  if(!title.empty()){auto room=pmlmrim::parseChatAddAck(p);if(!room.empty())EnsureChat(room,title);else debugLogA("MRIM conference creation rejected seq=%u",p.sequence);}
+  debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
  if(p.command==pmlmrim::USER_STATUS){
   const auto s=pmlmrim::parseStatusUpdate(p);
+  if(m_chatEnabled && pmlmrim::isChatAddress(s.email))return;
+  if(SuppressRosterContact(s.email))return;
   auto c=EnsureContact(s.email.c_str());
   if(c){
    const WORD oldIconStatus = getWord(c,"Status",ID_STATUS_OFFLINE);
@@ -290,10 +318,16 @@ void CMrimProto::HandlePacket(const pmlmrim::Packet& p){
    } else {
     db_unset(c,m_szModuleName,"XStatusUri");
     db_unset(c,m_szModuleName,"XStatusName");
-    db_unset(c,m_szModuleName,"StatusMsg");
-     db_unset(c,m_szModuleName,"XStatusMsg");
-    db_unset(c,"CList","StatusMsg");
+    db_unset(c,m_szModuleName,"XStatusMsg");
+    // Plain presence text is independent of the X-status icon.
+    if (s.status!=pmlmrim::OFFLINE && (!s.xstatusDescription.empty() || !s.xstatusTitle.empty())) {
+     const auto& ordinaryText=s.xstatusDescription.empty()?s.xstatusTitle:s.xstatusDescription;
+     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
+     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
+     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
+    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
    }
+   ApplyXStatusIcon(c);
    if (oldIconStatus != getWord(c,"Status",ID_STATUS_OFFLINE) || oldIconActive != getByte(c,"XStatusActive",0) || mir_strcmp(oldIconUri.c_str(), getMStringA(c,"XStatusUri").c_str())) { MrimX86Trace("XICON dispatch (x86 isolated)"); ApplyXStatusIcon(c); }
   }
   debugLogA("MRIM presence applied: status=0x%X, xstatus=%s",s.status,s.xstatusUri.c_str());
@@ -323,6 +357,10 @@ void CMrimProto::HandlePacket(const pmlmrim::Packet& p){
  if(p.command==pmlmrim::MESSAGE_ACK){
   MrimX86Trace("MESSAGE parse BEFORE",p.command);
   auto m=pmlmrim::parseIncomingMessage(p);
+  if(m.hasChat || (m_chatEnabled && pmlmrim::isChatAddress(m.sender))){
+   if(m_chatEnabled && pmlmrim::isChatAddress(m.sender))HandleChat(m);
+   if(!(m.flags&4u))SendPacket(pmlmrim::makeMessageReceived(++m_seq,m.id,m.sender,p.minor>=20));return;
+  }
   MrimX86Trace("MESSAGE parsed",(unsigned)m.text.size());
   debugLogA("MRIM incoming: id=%u flags=0x%08X sender=%s textBytes=%u rtfBytes=%u utf8Bytes=%u",m.id,m.flags,m.sender.c_str(),(unsigned)m.rawTextBytes,(unsigned)m.rawRtfBytes,(unsigned)m.text.size());
   // MRIM NOTIFY (0x400) is typing activity, never a chat message.
@@ -390,18 +428,20 @@ c=db_add_contact(m_szModuleName, 0);
  }
 }
 void CMrimProto::ServerThread(void*){
+ ResetRosterTracking();
+ m_chatEnabled=getByte("EnableConferences",0)!=0;
  T2Utf host(m_server);int port=m_port;if(port<1||port>65535)port=2042;
  HNETLIBCONN conn=Netlib_OpenConnection(m_hNetlibUser,host,port,20);
  if(!conn){debugLogA("MRIM connect failed: %s:%d",host.get(),port);ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_NONETWORK);}
  else{
  {mir_cslock l(m_csSend);m_hConn=conn;}
  try{
- SendPacket(pmlmrim::makeHello(++m_seq));
+ SendPacket(pmlmrim::makeHello(++m_seq,m_chatEnabled?20:15));
  pmlmrim::Bytes pending;time_t lastPing=time(nullptr);
  while(!m_stop){
  NETLIBSELECT sel={};sel.dwTimeout=1000;sel.hReadConns[0]=conn;
  int ready=Netlib_Select(&sel);if(ready<0){debugLogA("MRIM Netlib_Select error, closing connection");break;}
- if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq)))break;lastPing=time(nullptr);}
+ if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq,m_chatEnabled?20:15)))break;lastPing=time(nullptr);}
  // Complete orphaned searches even when this server never sends ANKETA_INFO.
  {
   std::vector<HANDLE> expired;
@@ -436,12 +476,14 @@ void CMrimProto::ServerThread(void*){
   { mir_cslock lock(m_csPending);
     for (const auto& item : m_pendingSearches) interrupted.push_back(item.second.handle);
     m_pendingSearches.clear();
-    m_pendingProfiles.clear();
+    m_pendingProfiles.clear();m_chatCreates.clear();m_chatJoins.clear();
   }
   for (HANDLE handle : interrupted)
    ProtoBroadcastAck(0,ACKTYPE_SEARCH,ACKRESULT_FAILED,handle,0);
  }
- m_online=false;int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
- for (auto &c : AccContacts()) { setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
+ m_online=false;
+ StopFileTransfers();
+ ResetRosterTracking();Chat_Control(m_szModuleName,SESSION_OFFLINE);int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
+ for (auto &c : AccContacts()) { if(getByte(c,"ChatRoom",0))continue;setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
  if(old!=ID_STATUS_OFFLINE)ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);
 }

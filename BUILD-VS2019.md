@@ -30,3 +30,9 @@ C:\Miranda0967\protocols\PMLMRIM\PMLMRIM.vcxproj
 ## Проверка после сборки
 
 Проверьте загрузку в Miranda NG, подключение, прокрутку/группы контакт-листа, обычные и X-статусы, авторизацию, аватары. Файловую передачу проверяйте между двумя клиентами и учитывайте отсутствие MRIM-прокси.
+
+
+## 2026-11-26 supplement
+
+The `x64/0.96.7/bin15/PMLMRIM.sln` project-only solution can be copied with its sibling `protocols/` tree into the matching Miranda NG checkout. It is not a standalone SDK. Use the exact core revision and matching architecture; the XP and 0.96.8 build instructions above remain applicable. No MSVC build or live integration test has been performed during packaging.
+

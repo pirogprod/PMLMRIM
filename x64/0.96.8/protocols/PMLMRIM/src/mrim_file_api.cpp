@@ -115,17 +115,22 @@ HANDLE CMrimProto::SendFile(MCONTACT contact, const wchar_t*, wchar_t **paths)
   // Unique per account while negotiations are active.
   {
    mir_cslock lock(m_csFile);
-   do { session->id=randomId(); } while(!session->id || session->id==UINT32_MAX || m_fileNegotiations.count(session->id));
+   for (unsigned attempt=0; attempt<64; ++attempt) {
+    const uint32_t candidate=randomId();
+    if(candidate && candidate!=UINT32_MAX && !m_fileNegotiations.count(candidate)) { session->id=candidate; break; }
+   }
+   if(!session->id) throw std::runtime_error("cannot allocate MRIM transfer id");
    m_fileNegotiations[session->id]=session;
   }
   pmlmrim::FileOffer offer;
   offer.peer=session->peer; offer.id=session->id;
   offer.totalSize=static_cast<uint32_t>(total);
   offer.files=list; offer.addresses=addresses;
-  if(!SendPacket(pmlmrim::makeFileOffer(++m_seq,offer))) {
+  if(!SendPacket(pmlmrim::makeFileOffer(++m_seq,offer,m_chatEnabled?20:15))) {
    mir_cslock lock(m_csFile); m_fileNegotiations.erase(session->id);
    closesocket(listener); return nullptr;
   }
+  debugLogA("MRIM FT: offer sent id=%u version=1.%u files=%u bytes=%u",session->id,m_chatEnabled?20u:15u,(unsigned)session->files.size(),offer.totalSize);
   // The worker becomes responsible for closing the listener.
   auto *arg=new std::shared_ptr<FileNegotiation>(session);
   ForkThread(&CMrimProto::FileWorker,arg);
@@ -145,12 +150,14 @@ void CMrimProto::HandleIncomingFileOffer(const pmlmrim::FileOffer &offer)
  if(!m_online || offer.peer.empty() || offer.peer.size()>320 || !offer.id) return;
  auto refuse=[&]() {
   pmlmrim::FileOfferAck ack; ack.peer=offer.peer; ack.id=offer.id; ack.status=0;
-  SendPacket(pmlmrim::makeFileOfferAck(++m_seq,ack));
+  SendPacket(pmlmrim::makeFileOfferAck(++m_seq,ack,m_chatEnabled?20:15));
  };
  try {
   MCONTACT contact=FindContact(offer.peer.c_str());
   if(!contact) { refuse(); return; }
   auto files=pmlmrim::parseFileList(offer.files);
+  const std::wstring displayName=utf8ToWide(files[0].name);
+  for(const auto &file:files) (void)utf8ToWide(file.name);
   uint64_t total=0;
   for(const auto &f:files) total+=f.size;
   if(total!=offer.totalSize || offer.addresses.size()>8192) { refuse(); return; }
@@ -158,13 +165,15 @@ void CMrimProto::HandleIncomingFileOffer(const pmlmrim::FileOffer &offer)
   session->incoming=true; session->contact=contact; session->id=offer.id;
   session->peer=offer.peer; session->addresses=offer.addresses;
   session->files=std::move(files);
+  bool duplicate=false;
   {
    mir_cslock lock(m_csFile);
-   if(m_fileNegotiations.count(session->id)) { refuse(); return; }
-   m_fileNegotiations[session->id]=session;
+   duplicate=m_fileNegotiations.count(session->id)!=0;
+   if(!duplicate) m_fileNegotiations[session->id]=session;
   }
+  if(duplicate) { refuse(); return; }
   // File event is visible in the regular Miranda incoming-file dialog.
-  DB::FILE_BLOB blob(utf8ToWide(session->files[0].name).c_str());
+  DB::FILE_BLOB blob(displayName.c_str());
   blob.setSize(total);
   blob.setUserInfo(transferHandle(session->id));
   DB::EventInfo event;
@@ -187,8 +196,13 @@ void CMrimProto::HandleFileOfferAck(const pmlmrim::FileOfferAck &ack)
      mir_strcmpi(it->second->peer.c_str(),ack.peer.c_str())) return;
   session=it->second;
  }
+ debugLogA("MRIM FT: acknowledgement id=%u status=%u",ack.id,ack.status);
  if(ack.status==1) session->accepted=true;
- else { session->denied=true; session->cancelled=true; }
+ else {
+  session->denied=(ack.status==0);
+  session->cancelled=true;
+  if(ack.status==4) debugLogA("MRIM FT: peer requested proxy; direct-only transport cannot continue");
+ }
 }
 
 HANDLE CMrimProto::FileAllow(MCONTACT contact, HANDLE handle, const wchar_t *directory)
@@ -205,13 +219,24 @@ HANDLE CMrimProto::FileAllow(MCONTACT contact, HANDLE handle, const wchar_t *dir
   session->directory=directory;
   session->accepted=true;
  }
+ // Release a failed incoming negotiation and tell the peer that the transfer failed.
+ auto fail=[&](const char *reason, bool notify) -> HANDLE {
+  debugLogA("MRIM FT: cannot accept id=%u: %s",id,reason);
+  session->cancelled=true;
+  { mir_cslock lock(m_csFile); auto it=m_fileNegotiations.find(id);
+    if(it!=m_fileNegotiations.end() && it->second==session) m_fileNegotiations.erase(it); }
+  if(notify) { pmlmrim::FileOfferAck error; error.status=2; error.id=id; error.peer=session->peer;
+   SendPacket(pmlmrim::makeFileOfferAck(++m_seq,error,m_chatEnabled?20:15)); }
+  return nullptr;
+ };
  // Fail immediately if there is no usable direct endpoint.
  try { if(pmlmrim::parseFileEndpoints(session->addresses).empty()) throw std::runtime_error("no peer addresses"); }
- catch(...) { session->cancelled=true; return nullptr; }
+ catch(const std::exception &e) { return fail(e.what(),true); }
  WsaScope wsa;
- if(!wsa.ready) { session->cancelled=true; return nullptr; }
+ if(!wsa.ready) return fail("Winsock initialization failed",true);
  pmlmrim::FileOfferAck ack; ack.status=1; ack.id=id; ack.peer=session->peer;
- if(!SendPacket(pmlmrim::makeFileOfferAck(++m_seq,ack))) { session->cancelled=true; session->accepted=false; return nullptr; }
+ if(!SendPacket(pmlmrim::makeFileOfferAck(++m_seq,ack,m_chatEnabled?20:15))) return fail("cannot send acceptance",false);
+ debugLogA("MRIM FT: accepted incoming id=%u version=1.%u",id,m_chatEnabled?20u:15u);
  ForkThread(&CMrimProto::FileWorker,new std::shared_ptr<FileNegotiation>(session));
  wsa.transferToWorker();
  return handle;
@@ -229,7 +254,7 @@ int CMrimProto::FileDeny(MCONTACT contact,HANDLE handle,const wchar_t*)
  }
  session->cancelled=true;
  pmlmrim::FileOfferAck ack; ack.status=0; ack.id=id; ack.peer=session->peer;
- return SendPacket(pmlmrim::makeFileOfferAck(++m_seq,ack)) ? 0 : 1;
+ return SendPacket(pmlmrim::makeFileOfferAck(++m_seq,ack,m_chatEnabled?20:15)) ? 0 : 1;
 }
 
 int CMrimProto::FileCancel(MCONTACT contact,HANDLE handle)
@@ -280,6 +305,7 @@ void __cdecl CMrimProto::FileWorker(void *arg)
    if(!pmlmrim::setFileSocketTimeout(socket)) throw std::runtime_error("MRIM socket timeout setup failed");
   }
   session->socket=static_cast<uintptr_t>(socket);
+  if(session->cancelled || m_stop) throw std::runtime_error("MRIM transfer cancelled");
   ProtoBroadcastAck(session->contact,ACKTYPE_FILE,ACKRESULT_CONNECTED,handle);
   const std::string own=getMStringA("Email").c_str();
   std::vector<std::wstring> wideNames;
@@ -311,6 +337,7 @@ void __cdecl CMrimProto::FileWorker(void *arg)
    pmlmrim::receiveFilesOnSocket(socket,session->peer,own,session->files,session->directory,callback,cancelled);
   else
    pmlmrim::sendFilesOnSocket(socket,own,session->peer,session->files,session->paths,callback,cancelled);
+  if(cancelled()) throw std::runtime_error("MRIM transfer cancelled");
   ProtoBroadcastAck(session->contact,ACKTYPE_FILE,ACKRESULT_SUCCESS,handle);
  }
  catch(const std::exception &e) {
@@ -329,10 +356,13 @@ void __cdecl CMrimProto::FileWorker(void *arg)
 void CMrimProto::StopFileTransfers()
 {
  mir_cslock lock(m_csFile);
- for(auto &entry:m_fileNegotiations) {
-  auto &session=entry.second;
+ for(auto it=m_fileNegotiations.begin();it!=m_fileNegotiations.end();) {
+  auto &session=it->second;
   session->cancelled=true;
   SOCKET sock=static_cast<SOCKET>(session->socket.load());
   if(sock!=INVALID_SOCKET && sock!=0) shutdown(sock,SD_BOTH);
+  // Unaccepted incoming offers have no worker to remove them.
+  if(session->incoming && !session->accepted) it=m_fileNegotiations.erase(it);
+  else ++it;
  }
 }

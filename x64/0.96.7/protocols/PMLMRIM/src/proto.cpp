@@ -1,4 +1,4 @@
-﻿#include "stdafx.h"
+#include "stdafx.h"
 #include <memory>
 #include <algorithm>
 #include <cctype>
@@ -80,12 +80,24 @@ CMrimProto::CMrimProto(const char* module,const wchar_t* user):PROTO<CMrimProto>
  HookProtoEvent(ME_OPT_INITIALISE,&CMrimProto::OnOptionsInit);
  g_mrimXAccounts.push_back(this);
  CreateProtoService("/ChooseXStatus", &CMrimProto::OnChooseXStatus);
+ CreateProtoService("/PublishMicroblog", &CMrimProto::OnPublishMicroblog);
+ CreateProtoService("/ShowMicroblogs", &CMrimProto::OnShowMicroblogs);
  CreateProtoService(PS_GETAVATARCAPS, &CMrimProto::OnAvatarCaps);
  CreateProtoService(PS_GETAVATARINFO, &CMrimProto::OnGetAvatarInfo);
  HookProtoEvent(ME_CLIST_PREBUILDSTATUSMENU, &CMrimProto::OnPreBuildStatusMenu);
 }
-CMrimProto::~CMrimProto(){Shutdown();g_mrimXAccounts.erase(std::remove(g_mrimXAccounts.begin(),g_mrimXAccounts.end(),this),g_mrimXAccounts.end());}
+CMrimProto::~CMrimProto(){Shutdown();if(m_hRetryAuthMenu)Menu_RemoveItem(m_hRetryAuthMenu);if(m_hCreateChatMenu)Menu_RemoveItem(m_hCreateChatMenu);if(m_hJoinChatMenu)Menu_RemoveItem(m_hJoinChatMenu);g_mrimXAccounts.erase(std::remove(g_mrimXAccounts.begin(),g_mrimXAccounts.end(),this),g_mrimXAccounts.end());}
 void CMrimProto::OnModulesLoaded(){
+ GCREGISTER reg={};reg.pszModule=m_szModuleName;reg.ptszDispName=m_tszUserName;reg.iMaxText=4096;Chat_Register(&reg);
+ HookProtoEvent(ME_GC_EVENT,&CMrimProto::OnChatEvent);
+ CreateProtoService("/RetryAuth",&CMrimProto::OnRetryAuth);
+ CreateProtoService("/CreateChat",&CMrimProto::OnCreateChat);
+ CreateProtoService("/JoinChat",&CMrimProto::OnJoinChat);
+ HookProtoEvent(ME_CLIST_PREBUILDCONTACTMENU,&CMrimProto::OnPreBuildContactMenu);
+ if(!m_hRetryAuthMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Request authorization again");CMStringA service(FORMAT,"%s/RetryAuth",m_szModuleName);mi.pszService=service.GetBuffer();m_hRetryAuthMenu=Menu_AddContactMenuItem(&mi);}
+ if(!m_hCreateChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Create MRIM conference");CMStringA service(FORMAT,"%s/CreateChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hCreateChatMenu=Menu_AddContactMenuItem(&mi);}
+ if(!m_hJoinChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Join / refresh MRIM conference");CMStringA service(FORMAT,"%s/JoinChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hJoinChatMenu=Menu_AddContactMenuItem(&mi);}
+
  setAllContactStatuses(ID_STATUS_OFFLINE);
  HookProtoEvent(ME_USERINFO_INITIALISE,&CMrimProto::OnUserInfoInit);
  EnsureXStatusMenu();
@@ -96,6 +108,7 @@ void CMrimProto::OnModulesLoaded(){
  // Repair contacts imported by older builds as temporary/hidden. Only touch
  // contacts belonging to this protocol, not the user's other accounts.
  for(auto& c:AccContacts()){
+  if(getByte(c,"ChatRoom",0))continue;
   {
    if(getMStringA(c,"Email").IsEmpty()){
     CMStringA oldEmail=getMStringA(c,"e-mail");
@@ -231,6 +244,53 @@ static bool MrimAskStatusMessage(HWND owner, const wchar_t* caption, std::wstrin
  return true;
 }
 
+INT_PTR __cdecl CMrimProto::OnPublishMicroblog(WPARAM, LPARAM)
+{
+ HWND owner = GetForegroundWindow();
+ if (!m_online) {
+  MessageBoxW(owner, L"Сначала подключитесь к MRIM.", L"PMLMRIM", MB_ICONINFORMATION);
+  return 0;
+ }
+ if (!m_chatEnabled) {
+  MessageBoxW(owner, L"Для микроблога требуется MRIM 1.20. Включите в настройках аккаунта Conferences / microblog (MRIM 1.20), переподключитесь и повторите публикацию.", L"PMLMRIM", MB_ICONINFORMATION);
+  return 0;
+ }
+ std::wstring text;
+ if (!MrimAskStatusMessage(owner, L"Микроблог (до 160 символов):", text)) return 0;
+ if (text.empty() || text.size() > 160) {
+  MessageBoxW(owner, L"Длина сообщения: от 1 до 160 символов UTF-16.", L"PMLMRIM", MB_ICONWARNING);
+  return 0;
+ }
+ try {
+  const auto seq=++m_seq;
+  if (!SendPacket(pmlmrim::makeMicroblogPost(seq, text)))
+   MessageBoxW(owner, L"Не удалось отправить запись.", L"PMLMRIM", MB_ICONWARNING);
+  else {
+   debugLogA("MRIM microblog: CHANGE_USER_BLOG_STATUS sent seq=%u units=%u",seq,(unsigned)text.size());
+   MessageBoxW(owner, L"Запрос публикации отправлен. Проверьте запись на другом клиенте.", L"PMLMRIM", MB_ICONINFORMATION);
+  }
+ } catch (...) {
+  MessageBoxW(owner, L"Ошибка формирования микроблога.", L"PMLMRIM", MB_ICONWARNING);
+ }
+ return 0;
+}
+
+INT_PTR __cdecl CMrimProto::OnShowMicroblogs(WPARAM, LPARAM)
+{
+ std::vector<MicroblogEntry> entries;
+ { mir_cslock lock(m_csBlog); entries=m_microblogEntries; }
+ std::wstring feed;
+ if (entries.empty()) feed=L"Пока нет полученных записей микроблога.";
+ else for (auto it=entries.rbegin(); it!=entries.rend(); ++it) {
+  const auto sender=ptrW(mir_utf8decodeW(it->sender.c_str()));
+  feed+=sender ? sender.get() : L"(неизвестный контакт)";
+  feed+=L": ";feed+=it->text;feed+=L"\r\n\r\n";
+  if (feed.size()>15000) break;
+ }
+ MessageBoxW(GetForegroundWindow(),feed.c_str(),L"PMLMRIM — микроблог",MB_ICONINFORMATION);
+ return 0;
+}
+
 void CMrimProto::EnsureXStatusMenu()
 {
  if (m_hXStatusMenu) return;
@@ -249,6 +309,20 @@ void CMrimProto::EnsureXStatusMenu()
  item.name.w = const_cast<wchar_t*>(m_xStatusMenuLabel.c_str()); // Miranda 0.96.7 CMenuItem expects mutable pointer
  item.position = 200100;
  m_hXStatusMenu = Menu_AddProtoMenuItem(&item, m_szModuleName);
+ CMenuItem blog(&g_plugin);
+ blog.root = root;
+ blog.pszService = "/PublishMicroblog";
+ blog.flags |= CMIF_UNICODE;
+ blog.name.w = const_cast<wchar_t*>(L"Микроблог: опубликовать...");
+ blog.position = 200101;
+ m_hMicroblogMenu = Menu_AddProtoMenuItem(&blog, m_szModuleName);
+ CMenuItem feed(&g_plugin);
+ feed.root=root;
+ feed.pszService="/ShowMicroblogs";
+ feed.flags |= CMIF_UNICODE;
+ feed.name.w=const_cast<wchar_t*>(L"Микроблог: последние записи...");
+ feed.position=200102;
+ Menu_AddProtoMenuItem(&feed, m_szModuleName);
 }
 int __cdecl CMrimProto::OnPreBuildStatusMenu(WPARAM, LPARAM)
 {
@@ -445,6 +519,7 @@ void CMrimProto::Shutdown(){
  // An offline transition does not necessarily trigger USER_STATUS per buddy.
  // Clear this protocol's extra icons explicitly on disconnect.
  for (auto &c : AccContacts()) {
+  if(getByte(c,"ChatRoom",0))continue;
   setByte(c, "XStatusActive", 0);
   ApplyXStatusIcon(c);
  }
@@ -454,16 +529,146 @@ void CMrimProto::Shutdown(){
 uint32_t CMrimProto::ToMrimStatus(int s){if(s==ID_STATUS_INVISIBLE)return pmlmrim::INVISIBLE;if(s==ID_STATUS_AWAY||s==ID_STATUS_NA||s==ID_STATUS_DND)return pmlmrim::AWAY;return pmlmrim::ONLINE;}
 int CMrimProto::ToMirandaStatus(uint32_t s){if(s==pmlmrim::ONLINE || s==4u)return ID_STATUS_ONLINE;if(s==pmlmrim::AWAY)return ID_STATUS_AWAY;if(s==pmlmrim::INVISIBLE)return ID_STATUS_INVISIBLE;return ID_STATUS_OFFLINE;}
 INT_PTR CMrimProto::GetCaps(int t,MCONTACT){switch(t){case PFLAGNUM_1:return PF1_IM|PF1_FILE|PF1_AUTHREQ|PF1_BASICSEARCH|PF1_SEARCHBYEMAIL|PF1_ADDSEARCHRES|PF1_USERIDISEMAIL;case PFLAGNUM_2:return PF2_ONLINE|PF2_SHORTAWAY|PF2_LONGAWAY|PF2_INVISIBLE;case PFLAGNUM_3:return PF2_SHORTAWAY|PF2_LONGAWAY;case PFLAGNUM_4:return PF4_AVATARS;case PFLAG_UNIQUEIDTEXT:return (INT_PTR)TranslateT("Email");case PFLAG_MAXLENOFMESSAGE:return 4096;}return 0;}
-MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email))return c;return 0;}
+MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!getByte(c,"ChatRoom",0) && (!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email)))return c;return 0;}
 MCONTACT CMrimProto::EnsureContact(const char* email){MCONTACT c=FindContact(email);if(c){
   // A previously created temporary/hidden contact becomes a normal roster contact.
   Contact::PutOnList(c);Contact::Hide(c,false);
   db_unset(c,"CList","NotOnList");db_unset(c,"CList","Hidden");
   return c;
  }
+#ifdef DBAC_NOTINLIST
+ c=db_add_contact(m_szModuleName, 0);
+#else
  c=db_add_contact(); if(c) Proto_AddToContact(c,m_szModuleName);
+#endif
  if(c){setString(c,"Email",email);setWord(c,"Status",ID_STATUS_OFFLINE);}return c;}
-MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;auto c=EnsureContact(email);if(c&&!(flags&PALF_TEMPORARY)){Contact::PutOnList(c);Contact::Hide(c,false);if(m_online)SendPacket(pmlmrim::makeAddContact(++m_seq,email.c_str()));}return c;}
+
+// Server indices are valid only for the current roster/session. The durable
+// queue stores addresses, never indices, so a reconnect cannot delete a wrong row.
+static std::string RosterKey(std::string email){
+ for(char& ch:email)if(ch>='A'&&ch<='Z')ch=char(ch-'A'+'a');
+ return email;
+}
+std::string CMrimProto::DeleteQueueKey(){
+ const std::string login=RosterKey(getMStringA("Email").c_str());
+ if(login.empty()||login.find_first_of("\r\n")!=std::string::npos)return {};
+ T2Utf host(m_server);const int port=m_port;
+ const std::string key="PendingRosterDeletes/"+RosterKey(host.get())+":"+std::to_string(port)+"/"+login;
+ if(key.size()>250)return {};
+ return key;
+}
+std::set<std::string> CMrimProto::ReadDeleteQueue(const std::string& key){
+ std::set<std::string> result;if(key.empty())return result;
+ const std::string data=getMStringA(key.c_str()).c_str();
+ size_t at=0;while(at<data.size()){
+  const size_t end=data.find('\n',at);const auto email=data.substr(at,end==std::string::npos?end:end-at);
+  if(!email.empty())result.insert(email);
+  if(end==std::string::npos)break;at=end+1;
+ }
+ return result;
+}
+bool CMrimProto::WriteDeleteQueue(const std::string& key,const std::set<std::string>& queue){
+ if(key.empty())return false;
+ std::string data;for(const auto& email:queue){data+=email;data+='\n';}
+ // Write even the empty queue so the return code also reports storage errors.
+ return db_set_s(0,m_szModuleName,key.c_str(),data.c_str())==0;
+}
+void CMrimProto::ResetRosterTracking(const std::string& key){
+ mir_cslock lock(m_csRoster);m_rosterQueueKey=key;m_rosterReady=false;
+ m_serverRoster.clear();m_rosterAdds.clear();m_rosterDeletes.clear();m_deletedThisSession.clear();m_removedOnServer.clear();
+}
+// Called with m_csRoster held. Do not retry a rejected request on a timer:
+// its ID may have changed. The next complete roster supplies fresh IDs.
+void CMrimProto::SendQueuedDelete(const std::string& email){
+ if(!m_rosterReady||m_stop||m_rosterQueueKey.empty())return;
+ for(const auto& item:m_rosterDeletes)if(item.second==email)return;
+ auto it=m_serverRoster.find(email);if(it==m_serverRoster.end())return;
+ const uint32_t seq=++m_seq;
+ try{
+  const auto packet=pmlmrim::makeRemoveContact(seq,it->second,m_chatEnabled?20:15);
+  m_rosterDeletes[seq]=email;
+  if(SendPacket(packet)){debugLogA("MRIM DELETE sent seq=%u id=%u",seq,it->second.id);return;}
+ }catch(const std::exception& e){debugLogA("MRIM DELETE cannot encode: %s",e.what());}
+ m_rosterDeletes.erase(seq);debugLogA("MRIM DELETE send failed; queued for reconnect");
+}
+bool CMrimProto::OnContactDeleted(MCONTACT c,uint32_t flags){
+ // Do not echo a server-originated deletion, and leave conference handling alone.
+ if((flags&CDF_FROM_SERVER)||getByte(c,"ChatRoom",0))return true;
+ auto address=getMStringA(c,"Email");if(address.IsEmpty())address=getMStringA(c,"e-mail");
+ const auto email=RosterKey(address.c_str());
+ if(email.empty()||email.find('@')==std::string::npos||email.find_first_of("\r\n")!=std::string::npos||pmlmrim::isChatAddress(email))return true;
+ mir_cslock lock(m_csRoster);
+ const auto key=DeleteQueueKey();if(key.empty()){debugLogA("MRIM DELETE: account identity unavailable");return false;}
+ // The standard local delete (flags=0) must also remove permanent MRIM buddies.
+ // Ignore automatic cleanup of temporary, non-roster contacts.
+ if(!(flags&CDF_DEL_CONTACT)&&!Contact::OnList(c)&&m_serverRoster.count(email)==0)return true;
+ if(m_deletedThisSession.count(email)||m_removedOnServer.count(email))return true;
+ auto queue=ReadDeleteQueue(key);queue.insert(email);
+ if(!WriteDeleteQueue(key,queue)){debugLogA("MRIM DELETE could not persist queue");return false;}
+ if(key==m_rosterQueueKey)SendQueuedDelete(email);
+ return true;
+}
+void CMrimProto::TrackRoster(const std::vector<pmlmrim::RosterContact>& contacts){
+ mir_cslock lock(m_csRoster);
+ m_serverRoster.clear();m_removedOnServer.clear();
+ for(const auto& entry:contacts){
+  const auto email=RosterKey(entry.email);
+  if(entry.flags&pmlmrim::CONTACT_FLAG_REMOVED)m_removedOnServer.insert(email);
+  else m_serverRoster[email]=entry;
+ }
+ // A live row wins over an older removed row for the same address.
+ for(const auto& item:m_serverRoster)m_removedOnServer.erase(item.first);
+ m_rosterReady=true;
+ if(m_rosterQueueKey.empty())return;
+ auto queue=ReadDeleteQueue(m_rosterQueueKey);auto updated=queue;
+ for(const auto& email:queue){
+  if(m_serverRoster.count(email)){SendQueuedDelete(email);continue;}
+  bool outstanding=false;
+  for(const auto& add:m_rosterAdds)if(add.second==email)outstanding=true;
+  for(const auto& del:m_rosterDeletes)if(del.second==email)outstanding=true;
+  if(!outstanding){updated.erase(email);m_deletedThisSession.insert(email);}
+ }
+ if(updated!=queue)WriteDeleteQueue(m_rosterQueueKey,updated);
+}
+bool CMrimProto::SuppressRosterContact(const std::string& address){
+ mir_cslock lock(m_csRoster);const auto email=RosterKey(address);
+ return m_removedOnServer.count(email)||m_deletedThisSession.count(email)||ReadDeleteQueue(m_rosterQueueKey).count(email);
+}
+void CMrimProto::HandleRosterAddAck(const pmlmrim::Packet& p){
+ mir_cslock lock(m_csRoster);auto it=m_rosterAdds.find(p.sequence);if(it==m_rosterAdds.end())return;
+ const auto ack=pmlmrim::parseContactAck(p);
+ const auto email=it->second;m_rosterAdds.erase(it);
+ if(ack.status==0&&ack.id>=20&&ack.id!=0xffffffffu){
+  pmlmrim::RosterContact entry;entry.email=email;entry.nickname=email;entry.id=ack.id;
+  m_serverRoster[email]=entry;m_removedOnServer.erase(email);
+  if(ReadDeleteQueue(m_rosterQueueKey).count(email))SendQueuedDelete(email);
+ }
+ debugLogA("MRIM ADD ack seq=%u status=%u id=%u",p.sequence,ack.status,ack.id);
+}
+void CMrimProto::HandleRosterDeleteAck(const pmlmrim::Packet& p){
+ mir_cslock lock(m_csRoster);auto it=m_rosterDeletes.find(p.sequence);if(it==m_rosterDeletes.end())return;
+ const auto ack=pmlmrim::parseContactAck(p);const auto email=it->second;m_rosterDeletes.erase(it);
+ if(ack.status==0){
+  m_serverRoster.erase(email);m_deletedThisSession.insert(email);
+  auto queue=ReadDeleteQueue(m_rosterQueueKey);queue.erase(email);WriteDeleteQueue(m_rosterQueueKey,queue);
+ }else debugLogA("MRIM DELETE rejected; will retry using next roster");
+ debugLogA("MRIM DELETE ack seq=%u status=%u",p.sequence,ack.status);
+}
+MCONTACT CMrimProto::AddToList(int flags,PROTOSEARCHRESULT* p){
+ if(!p)return 0;CMStringA email;if(p->flags&PSR_UNICODE)email=mir_u2a(p->id.w);else email=p->id.a;if(email.IsEmpty())return 0;
+ if(flags&PALF_TEMPORARY)return EnsureContact(email);
+ const auto address=RosterKey(email.c_str());
+ mir_cslock lock(m_csRoster);
+ for(const auto& del:m_rosterDeletes)if(del.second==address){debugLogA("MRIM ADD: removal awaiting ACK; retry after reconnect or ACK");return 0;}
+ const auto key=DeleteQueueKey();auto queue=ReadDeleteQueue(key);
+ if(queue.erase(address)&&!WriteDeleteQueue(key,queue))return 0;
+ m_deletedThisSession.erase(address);m_removedOnServer.erase(address);
+ auto c=EnsureContact(email);if(c){Contact::PutOnList(c);Contact::Hide(c,false);
+  if(m_online&&!m_stop){const auto seq=++m_seq;m_rosterAdds[seq]=address;
+   if(!SendPacket(pmlmrim::makeAddContact(seq,email.c_str())))m_rosterAdds.erase(seq);
+  }
+ }return c;
+}
 bool CMrimProto::SendPacket(const pmlmrim::Bytes& data){mir_cslock l(m_csSend);if(!m_hConn)return false;size_t pos=0;while(pos<data.size()){int n=Netlib_Send(m_hConn,(const char*)data.data()+pos,(int)(data.size()-pos),0);if(n<=0)return false;pos+=n;}return true;}
 int CMrimProto::SetStatus(int s){int old=m_iStatus;m_iDesiredStatus=s;if(s==ID_STATUS_OFFLINE){Shutdown();m_iStatus=ID_STATUS_OFFLINE;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
  if(m_online){m_iStatus=s;const CMStringA requestedUri = getMStringA("XStatusRequestedUri");
@@ -471,7 +676,7 @@ int CMrimProto::SetStatus(int s){int old=m_iStatus;m_iDesiredStatus=s;if(s==ID_S
    const auto title=getMStringA("XStatusRequestedTitle");
    const auto message=getMStringA("XStatusRequestedMessage");
    SetExtendedStatus(requestedUri.c_str(),title.c_str(),message.c_str());
-  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s)));
+  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s),m_chatEnabled?20:15));
   ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
  if(IsStatusConnecting(m_iStatus))return 0;
  if(getMStringA("Email").IsEmpty()||getMStringA("Password").IsEmpty()){ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_BADUSERID);return 0;}
@@ -488,9 +693,9 @@ bool CMrimProto::SetExtendedStatus(const std::string& uri, const std::string& ti
   st.uri=uri;
   // Agent and Renaissance peers announce X-status identifiers in lower case.
   std::transform(st.uri.begin(),st.uri.end(),st.uri.begin(),[](unsigned char c){return (char)std::tolower(c);});
-  st.title=pmlmrim::utf8ToMrimText(title);
-  st.description=pmlmrim::utf8ToMrimText(description);
-  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st);
+  st.title=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title):pmlmrim::utf8ToMrimText(title);
+  st.description=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(description):pmlmrim::utf8ToMrimText(description);
+  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st,1,m_chatEnabled?20:15);
   debugLogA("MRIM XStatus: sending status=0x%X uri=%s titleBytes=%u features=0x%X packetBytes=%u", st.status, st.uri.c_str(), (unsigned)st.title.size(), st.features, (unsigned)raw.size());
   if (!SendPacket(raw)) return false;
   debugLogA("MRIM XStatus: CHANGE_STATUS sent; server acceptance is not acknowledged by this command");
@@ -682,3 +887,91 @@ void __cdecl CMrimProto::ProfileRequestThread(void* arg){
  GetInfo(*contact,0);
 }
 
+
+// Chat contacts are owned by Miranda's chat subsystem, not by the buddy importer.
+static void MrimChatEvent(SESSION_INFO* si,int type,const std::string& actor,const std::string& text,const std::string& own,bool log=true)
+{
+ if(!si)return;
+ auto uid=ptrW(mir_utf8decodeW(actor.c_str()));
+ auto message=ptrW(mir_utf8decodeW(text.c_str()));
+ GCEVENT e={};e.si=si;e.iType=type;e.pszUID.w=uid.get();e.pszNick.w=uid.get();e.pszText.w=message.get();
+ e.pszStatus.w=TranslateT("Members");e.bIsMe=!actor.empty()&&!mir_strcmpi(actor.c_str(),own.c_str());
+ e.dwFlags=log?GCEF_ADDTOLOG:GCEF_SILENT;e.time=(uint32_t)time(nullptr);Chat_Event(&e);
+}
+SESSION_INFO* CMrimProto::EnsureChat(const std::string& room,const std::string& title,bool request)
+{
+ if(!m_chatEnabled||!pmlmrim::isChatAddress(room))return nullptr;
+ auto id=ptrW(mir_utf8decodeW(room.c_str()));
+ auto name=ptrW(mir_utf8decodeW((title.empty()?room:title).c_str()));
+ auto si=Chat_Find(id.get(),m_szModuleName);
+ bool refresh=!si || si->wStatus==ID_STATUS_OFFLINE;
+ if(!si){si=Chat_NewSession(GCW_CHATROOM,m_szModuleName,id.get(),name.get());if(!si)return nullptr;Chat_AddGroup(si,TranslateT("Members"));Chat_Control(si,SESSION_INITDONE);}
+ else if(!title.empty())Chat_ChangeSessionName(si,name.get());
+ Chat_Control(si,SESSION_ONLINE);
+ if(refresh && request)SendPacket(pmlmrim::makeChatMembersRequest(++m_seq,room));
+ return si;
+}
+void CMrimProto::HandleChat(const pmlmrim::IncomingMessage& m)
+{
+ const auto& c=m.chat;auto si=EnsureChat(m.sender,c.name, !m.hasChat || (c.type!=pmlmrim::MC_MEMBERS && c.type!=pmlmrim::MC_INVITE && c.type!=pmlmrim::MC_DESTROYED && c.type!=pmlmrim::MC_DETACHED));if(!si)return;
+ const std::string own=getMStringA("Email").c_str();
+ auto member=[&](const std::string& who,bool add,bool log){if(who.empty())return;auto uid=ptrW(mir_utf8decodeW(who.c_str()));bool exists=false;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())if(!mir_wstrcmpi(u->pszUID,uid.get())){exists=true;break;}}if(add!=exists)MrimChatEvent(si,add?GC_EVENT_JOIN:GC_EVENT_PART,who,"",own,log);};
+ if(!m.hasChat){if(!m.text.empty())MrimChatEvent(si,GC_EVENT_MESSAGE,m.sender,m.text,own);return;}
+ switch(c.type){
+ case pmlmrim::MC_MESSAGE:
+  if(!c.actor.empty()&&!m.text.empty()&&mir_strcmpi(c.actor.c_str(),own.c_str())){member(c.actor,true,false);MrimChatEvent(si,GC_EVENT_MESSAGE,c.actor,m.text,own);}break;
+ case pmlmrim::MC_MEMBERS:{
+  std::vector<std::string> old;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())old.push_back(T2Utf(u->pszUID).get());}
+  for(const auto& who:old){bool found=false;for(const auto& now:c.members)if(!mir_strcmpi(who.c_str(),now.c_str())){found=true;break;}if(!found)member(who,false,false);}
+  for(const auto& who:c.members)member(who,true,false);break;}
+ case pmlmrim::MC_ADD_MEMBERS:for(const auto& who:c.members)member(who,true,true);break;
+ case pmlmrim::MC_ATTACHED:member(c.actor,true,true);break;
+ case pmlmrim::MC_DETACHED:member(c.actor,false,true);if(!mir_strcmpi(c.actor.c_str(),own.c_str()))Chat_Control(si,SESSION_OFFLINE);break;
+ case pmlmrim::MC_DESTROYED:Chat_Control(si,SESSION_OFFLINE);break;
+ case pmlmrim::MC_INVITE:member(c.actor,true,false);Chat_Control(si,SESSION_OFFLINE);Chat_SetStatusbarText(si,TranslateT("Invitation received. Use Join / refresh MRIM conference in the contact menu."));Chat_Control(si,WINDOW_VISIBLE);break;
+ default:break;
+ }
+}
+int __cdecl CMrimProto::OnChatEvent(WPARAM,LPARAM lp)
+{
+ auto e=(GCHOOK*)lp;if(!e||!e->si||mir_strcmp(e->si->pszModule,m_szModuleName)||!m_chatEnabled||!m_online)return 0;
+ const std::string room=T2Utf(e->si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 0;
+ if(e->iType==GC_USER_MESSAGE && e->si->wStatus!=ID_STATUS_OFFLINE && e->ptszText && *e->ptszText){
+  try{const std::string text=T2Utf(e->ptszText).get();auto packet=pmlmrim::makeTextMessage(++m_seq,room,text,getByte("MessageEncoding",1)!=0);packet[4]=20;
+   if(SendPacket(packet)){const std::string own=getMStringA("Email").c_str();MrimChatEvent(e->si,GC_EVENT_MESSAGE,own,text,own);}
+   else Chat_SetStatusbarText(e->si,TranslateT("Network send failed"));
+  }catch(...){Chat_SetStatusbarText(e->si,TranslateT("Message encoding failed"));}
+ }
+ return 0;
+}
+int __cdecl CMrimProto::OnPreBuildContactMenu(WPARAM w,LPARAM)
+{
+ MCONTACT c=(MCONTACT)w;bool buddy=c&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&!getByte(c,"ChatRoom",0)&&!pmlmrim::isChatAddress(getMStringA(c,"Email").c_str());
+ if(m_hRetryAuthMenu)Menu_ShowItem(m_hRetryAuthMenu,buddy&&m_online&&getByte(c,"Auth",0));
+ if(m_hCreateChatMenu)Menu_ShowItem(m_hCreateChatMenu,buddy&&m_online&&m_chatEnabled);
+ if(m_hJoinChatMenu)Menu_ShowItem(m_hJoinChatMenu,c&&m_online&&m_chatEnabled&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&getByte(c,"ChatRoom",0));
+ return 0;
+}
+INT_PTR __cdecl CMrimProto::OnRetryAuth(WPARAM w,LPARAM)
+{
+ MCONTACT c=(MCONTACT)w;if(!c||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0)||!getByte(c,"Auth",0))return 1;
+ return AuthRequest(c,TranslateT("Please authorize me"));
+}
+INT_PTR __cdecl CMrimProto::OnCreateChat(WPARAM w,LPARAM)
+{
+ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0))return 1;
+ const std::string peer=getMStringA(c,"Email").c_str();if(peer.empty()||pmlmrim::isChatAddress(peer))return 1;
+ const std::string title=std::string("Conference: ")+peer;const uint32_t seq=++m_seq;
+ try{auto packet=pmlmrim::makeChatAttach(seq,"",title,{peer});{mir_cslock l(m_csPending);m_chatCreates[seq]=title;}if(SendPacket(packet))return 0;}catch(...){}
+ {mir_cslock l(m_csPending);m_chatCreates.erase(seq);}return 1;
+}
+
+INT_PTR __cdecl CMrimProto::OnJoinChat(WPARAM w,LPARAM)
+{
+ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||!getByte(c,"ChatRoom",0))return 1;
+ auto si=Chat_Find(c,m_szModuleName);if(!si)return 1;const std::string room=T2Utf(si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 1;
+ const uint32_t seq=++m_seq;
+ try{if(si->wStatus!=ID_STATUS_OFFLINE)return SendPacket(pmlmrim::makeChatMembersRequest(seq,room))?0:1;
+  auto packet=pmlmrim::makeChatAttach(seq,room,T2Utf(si->ptszName).get());{mir_cslock l(m_csPending);m_chatJoins[seq]=room;}if(SendPacket(packet))return 0;
+ }catch(...){} {mir_cslock l(m_csPending);m_chatJoins.erase(seq);}return 1;
+}

@@ -1,0 +1,1794 @@
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/res/resource.rc
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/res/resource.rc
+@@ -21,7 +21,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+- CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
++ CONTROL "Conferences / microblog (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDD_OPTIONS DIALOGEX 0,0,190,158
+ STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD
+@@ -42,7 +42,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+- CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
++ CONTROL "Conferences / microblog (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDI_PMLMRIM ICON "pmlmrim.ico"
+ 
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -33,8 +33,7 @@
+  return out;
+ }
+ }
+-// MRIM 1.13 uses CP1251 for UNICODE_STRING unless UTF16CAPABLE was negotiated.
+-// This client does not negotiate UTF16CAPABLE, so UTF-16LE would corrupt Cyrillic.
++// Legacy MRIM strings use CP1251. User text is decoded separately below.
+ std::string mrimTextToUtf8(const std::string& raw) {
+ #ifdef _WIN32
+  if(raw.empty()) return {};
+@@ -45,11 +44,12 @@
+  std::string out(len,'\0'); WideCharToMultiByte(CP_UTF8,0,wide.data(),n,&out[0],len,nullptr,nullptr);
+  return out;
+ #else
+- return raw; // Windows Miranda build uses Win32 conversion above.
++ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
++ std::string le; for(unsigned char c:raw){uint16_t u=c<128?c:cp1251[c-128];le.push_back(char(u));le.push_back(char(u>>8));}
++ return utf16leToUtf8(le);
+ #endif
+ }
+-// Optional UTF-16LE conversion helper. Do not use for extended statuses
+-// unless UTF16CAPABLE was negotiated; this client currently uses CP1251.
++// UTF-16LE encoding for the explicitly selected modern MRIM mode.
+ std::string utf8ToMrimUnicode(const std::string& text) {
+ #ifdef _WIN32
+  if (text.empty()) return {};
+@@ -61,7 +61,7 @@
+  for (int i=0;i<n;++i) {result[size_t(i)*2]=char(wide[i]&0xff);result[size_t(i)*2+1]=char(wide[i]>>8);}
+  return result;
+ #else
+- return text;
++ return utf8ToUtf16le(text);
+ #endif
+ }
+ std::string utf8ToMrimText(const std::string& text) {
+@@ -80,9 +80,57 @@
+   throw std::runtime_error("CP1251 conversion failed");
+  return out;
+ #else
++ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
++ auto le=utf8ToUtf16le(text);std::string result;
++ for(size_t i=0;i<le.size();i+=2){uint16_t u=uint8_t(le[i])|(uint16_t(uint8_t(le[i+1]))<<8);if(u<128){result.push_back(char(u));continue;}size_t k=0;while(k<128 && (cp1251[k]!=u || u==0xfffd))++k;if(k==128)throw std::runtime_error("text not representable in CP1251");result.push_back(char(k+128));}
++ return result;
++#endif
++}
++// For servers mixing legacy and modern clients, only override legacy encoding
++// when the byte pattern is strongly indicative of UTF-16LE (ASCII/Cyrillic).
++// A genuine CP1251 string must not be interpreted as UTF-16 just because its length is even.
++static bool looksLikeUtf16(const std::string& raw) {
++ if(raw.empty() || raw.size()%2) return false;
++ size_t strong=0;
++ for(size_t i=0;i<raw.size();i+=2){
++  unsigned lo=uint8_t(raw[i]), hi=uint8_t(raw[i+1]);
++  if(hi==0 && (lo>=0x20 || lo==9 || lo==10 || lo==13)) ++strong;
++  else if(hi==4 && lo>=0x01 && lo<=0xFF) ++strong;
++  else if(hi>=0xd8 && hi<=0xdb && i+3<raw.size() && uint8_t(raw[i+3])>=0xdc && uint8_t(raw[i+3])<=0xdf) return true;
++  else if(hi==0 && lo==0 && i+2==raw.size()) ++strong;
++ }
++ return strong!=0 && strong >= (raw.size()/2+1)/2;
++}
++static std::string decodeUtf16Text(std::string raw) {
++ // Some legacy bridges include a final NUL in a length-prefixed string.
++ while(raw.size()>=2 && raw[raw.size()-1]==0 && raw[raw.size()-2]==0) raw.resize(raw.size()-2);
++ auto text=utf16leToUtf8(raw);
++ for(unsigned char ch:text) if(ch<0x20 && ch!=9 && ch!=10 && ch!=13)
++  throw std::runtime_error("control byte in MRIM Unicode text");
+  return text;
+-#endif
+-}
++}
++static std::string decodeUserText(const std::string& raw, uint16_t minor, bool explicitUnicode=false, bool explicitLegacy=false) {
++ if(raw.empty()) return {};
++ if(explicitLegacy) return mrimTextToUtf8(raw);
++ if(explicitUnicode) return decodeUtf16Text(raw);
++ if(looksLikeUtf16(raw)) {try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* unmarked legacy text */ }}
++ // Modern unflagged fields normally use UTF-16LE. Preserve common
++ // unmarked CP1251/ASCII from legacy bridges, rather than turning pairs of
++ // printable bytes into unrelated Unicode characters. Ambiguous byte pairs
++ // cannot be resolved perfectly without an encoding flag.
++ bool legacyText=true;
++ for(unsigned char ch:raw) {
++  if(ch==9 || ch==10 || ch==13 || (ch>=0x20 && ch<0x7f) || ch>=0xc0 || ch==0xa8 || ch==0xb8) continue;
++  legacyText=false;break;
++ }
++ if(minor>=16 && !legacyText && raw.size()%2==0) {
++  try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* invalid guess */ }
++ }
++ // A single trailing legacy C string terminator is not part of the message.
++ if(!raw.empty() && raw.back()==0) return mrimTextToUtf8(raw.substr(0,raw.size()-1));
++ return mrimTextToUtf8(raw);
++}
++
+ HelloAck parseHelloAck(const Packet& p){if(p.command!=HELLO_ACK)throw std::runtime_error("expected HELLO_ACK");size_t i=0;return {u32(p.body,i)};}
+ StatusUpdate parseStatusUpdate(const Packet& p){
+  if(p.command!=USER_STATUS)throw std::runtime_error("expected USER_STATUS");
+@@ -97,7 +145,7 @@
+    const std::string description=str(p.body,i);
+    std::string email=str(p.body,i);
+    if(email.find('@')==std::string::npos)throw std::runtime_error("invalid extended presence address");
+-   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=mrimTextToUtf8(title); s.xstatusDescription=mrimTextToUtf8(description);
++   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=decodeUserText(title,p.minor); s.xstatusDescription=decodeUserText(description,p.minor);
+    // The capabilities field on known MRIM servers is a uint32, but
+    // some implementations wrap those four bytes in an LPS. Accept both.
+    if(i<p.body.size()) {
+@@ -168,7 +216,10 @@
+  m.rawTextBytes=rawText.size();
+  // MRIM v1.16 flag: some peers send UTF-16LE even if our own login uses CP1251.
+  // The Unicode message flag applies to the message body, not to sender or RTF.
+- m.text=((m.flags&0x00100000u) || (p.minor>=20 && isChatAddress(m.sender) && !(m.flags&0x00200000u)))?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
++ // Authorization payloads are normally ASCII Base64, not UTF-16 text.
++ const bool legacy=(m.flags&0x00200000u)!=0;
++ const bool unicode=(m.flags&0x00100000u)!=0 || (p.minor>=20 && isChatAddress(m.sender));
++ m.text=decodeUserText(rawText,p.minor,unicode && !(m.flags&8u),legacy);
+  std::string rawRtf=str(p.body,i);
+  m.rawRtfBytes=rawRtf.size();
+  if(m.flags&8u){auto reason=decodeAuthReason(m.text,p.minor>=17 && !(m.flags&0x00200000u));if(reason==m.text && !rawRtf.empty()) {auto decoded=decodeAuthReason(rawRtf,p.minor>=17 && !(m.flags&0x00200000u));if(decoded!=rawRtf)reason=decoded;}m.text=reason;}
+@@ -274,7 +325,7 @@
+     if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=decodeUserText(value,p.minor);else if(k==9)contact->xstatusDescription=decodeUserText(value,p.minor);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.cpp
+@@ -32,21 +32,33 @@
+  putString(p.body,uri.empty() ? (status==AWAY ? "STATUS_AWAY" : "STATUS_ONLINE") : uri);
+  putString(p.body,title); putString(p.body,description);
+  put32(p.body,0x02DFu); // capabilities are UL in LOGIN2, unlike CHANGE_STATUS
+- putString(p.body,"client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
++ putString(p.body,minor>=20 ? "client=\"pmlmrim\" version=\"5.5\" build=\"2000\"" : "client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
+  if(minor>=16)putString(p.body,"ru");
+  if(minor>=20){putString(p.body,"");putString(p.body,"");}
+- putString(p.body,"MRA 5.0 (build 2000);");
++ putString(p.body,minor>=20 ? "MRA 5.5 (build 2000);" : "MRA 5.0 (build 2000);");
+  return encode(p);
+ }
+-Bytes makeStatus(uint32_t seq,uint32_t status) { Packet p; p.sequence=seq; p.command=CHANGE_STATUS; put32(p.body,status); return encode(p); }
+-Bytes makePing(uint32_t seq) { Packet p; p.sequence=seq; p.command=PING; return encode(p); }
++Bytes makeStatus(uint32_t seq,uint32_t status,uint16_t minor) {
++ Packet p; p.minor=minor; p.sequence=seq; p.command=CHANGE_STATUS; put32(p.body,status);
++ if(minor>=20){putString(p.body,status==AWAY?"STATUS_AWAY":"STATUS_ONLINE");putString(p.body,"");putString(p.body,"");put32(p.body,4);put32(p.body,0x02dfu);}
++ return encode(p);
++}
++Bytes makePing(uint32_t seq,uint16_t minor) { Packet p; p.minor=minor; p.sequence=seq; p.command=PING; return encode(p); }
+ Bytes makeMicroblogPost(uint32_t seq, const std::wstring& text) {
+- if (text.empty() || text.size() > 160) throw std::length_error("Microblog maximum 160 UTF-16 code units");
+- // MRIM microblog: flags UL(1) + LPS containing raw UTF-16LE.
++ Bytes utf16;
++ for(size_t i=0;i<text.size();++i){
++  uint32_t c=uint32_t(text[i]);
++  if(c>=0xd800 && c<=0xdbff){
++   if(i+1>=text.size() || uint32_t(text[i+1])<0xdc00 || uint32_t(text[i+1])>0xdfff)throw std::runtime_error("invalid microblog surrogate");
++   put16(utf16,uint16_t(c));put16(utf16,uint16_t(text[++i]));
++  } else if(c>=0xdc00 && c<=0xdfff)throw std::runtime_error("invalid microblog surrogate");
++  else if(c<=0xffff)put16(utf16,uint16_t(c));
++  else if(c<=0x10ffff){c-=0x10000;put16(utf16,uint16_t(0xd800+(c>>10)));put16(utf16,uint16_t(0xdc00+(c&1023)));}
++  else throw std::runtime_error("invalid microblog character");
++ }
++ if(utf16.empty() || utf16.size()>320)throw std::length_error("Microblog maximum 160 UTF-16 code units");
+  Packet p; p.minor=20; p.sequence=seq; p.command=CHANGE_USER_BLOG_STATUS;
+- put32(p.body,1);
+- put32(p.body, uint32_t(text.size()*2));
+- for (wchar_t c : text) put16(p.body, uint16_t(c));
++ put32(p.body,1);put32(p.body,uint32_t(utf16.size()));p.body.insert(p.body.end(),utf16.begin(),utf16.end());
+  return encode(p);
+ }
+ 
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
+@@ -19,8 +19,8 @@
+ Bytes makeHello(uint32_t sequence, uint16_t minor=15);
+ Bytes makeLogin(uint32_t sequence, const std::string& email, const std::string& password, uint32_t status=ONLINE,
+  const std::string& uri = {}, const std::string& title = {}, const std::string& description = {}, uint16_t minor=15);
+-Bytes makeStatus(uint32_t sequence, uint32_t status);
+-Bytes makePing(uint32_t sequence);
++Bytes makeStatus(uint32_t sequence, uint32_t status, uint16_t minor=15);
++Bytes makePing(uint32_t sequence, uint16_t minor=15);
+ // MRIM 1.20+ microblog; UTF-16LE, at most 160 UTF-16 code units.
+ Bytes makeMicroblogPost(uint32_t sequence, const std::wstring& text);
+ struct BlogUpdate { std::string sender; uint64_t postId=0; uint32_t timestamp=0; std::wstring text; };
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_xstatus_wire.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_xstatus_wire.h
+@@ -12,7 +12,7 @@
+ inline uint32_t read32(const Bytes& b,size_t& p){if(p>b.size()||b.size()-p<4)throw std::runtime_error("truncated u32");uint32_t v=uint32_t(b[p])|(uint32_t(b[p+1])<<8)|(uint32_t(b[p+2])<<16)|(uint32_t(b[p+3])<<24);p+=4;return v;}
+ inline std::string readstr(const Bytes& b,size_t& p){uint32_t n=read32(b,p);if(n>1048576||p>b.size()||n>b.size()-p)throw std::runtime_error("invalid string");std::string s(b.begin()+p,b.begin()+p+n);p+=n;return s;}
+ // Strings are pre-encoded according to negotiated capabilities. PMLMRIM
+-// currently sends CP1251 title/description (no UTF16CAPABLE negotiation).
++// sends CP1251 in legacy mode and UTF-16LE in opt-in MRIM 1.20 mode.
+ inline Bytes makeChangeBody(const State& s){Bytes b;u32(b,s.status);str(b,s.uri);str(b,s.title);str(b,s.description);Bytes featureBytes;u32(featureBytes,s.features);u32(b,4);b.insert(b.end(),featureBytes.begin(),featureBytes.end());return b;}
+ // Wrap the extended body into a standard 44-byte MRIM packet with caller-selected
+ // protocol version. The caller must only use this with negotiated 1.15+ peers.
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.cpp
+@@ -355,6 +355,10 @@
+   MessageBoxW(owner, L"Сначала подключитесь к MRIM.", L"PMLMRIM", MB_ICONINFORMATION);
+   return 0;
+  }
++ if (!m_chatEnabled) {
++  MessageBoxW(owner, L"Для микроблога требуется MRIM 1.20. Включите в настройках аккаунта Conferences / microblog (MRIM 1.20), переподключитесь и повторите публикацию.", L"PMLMRIM", MB_ICONINFORMATION);
++  return 0;
++ }
+  std::wstring text;
+  if (!MrimAskStatusMessage(owner, L"Микроблог (до 160 символов):", text)) return 0;
+  if (text.empty() || text.size() > 160) {
+@@ -362,10 +366,13 @@
+   return 0;
+  }
+  try {
+-  if (!SendPacket(pmlmrim::makeMicroblogPost(++m_seq, text)))
++  const auto seq=++m_seq;
++  if (!SendPacket(pmlmrim::makeMicroblogPost(seq, text)))
+    MessageBoxW(owner, L"Не удалось отправить запись.", L"PMLMRIM", MB_ICONWARNING);
+-  else
+-   MessageBoxW(owner, L"Запись отправлена серверу (MRIM 1.20+). Подтверждения по протоколу нет.", L"PMLMRIM", MB_ICONINFORMATION);
++  else {
++   debugLogA("MRIM microblog: CHANGE_USER_BLOG_STATUS sent seq=%u units=%u",seq,(unsigned)text.size());
++   MessageBoxW(owner, L"Запрос публикации отправлен. Проверьте запись на другом клиенте.", L"PMLMRIM", MB_ICONINFORMATION);
++  }
+  } catch (...) {
+   MessageBoxW(owner, L"Ошибка формирования микроблога.", L"PMLMRIM", MB_ICONWARNING);
+  }
+@@ -820,7 +827,7 @@
+    const auto title=getMStringA("XStatusRequestedTitle");
+    const auto message=getMStringA("XStatusRequestedMessage");
+    SetExtendedStatus(requestedUri.c_str(),title.c_str(),message.c_str());
+-  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s)));
++  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s),m_chatEnabled?20:15));
+   ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
+  if(IsStatusConnecting(m_iStatus))return 0;
+  if(getMStringA("Email").IsEmpty()||getMStringA("Password").IsEmpty()){ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_BADUSERID);return 0;}
+@@ -837,9 +844,9 @@
+   st.uri=uri;
+   // Agent and Renaissance peers announce X-status identifiers in lower case.
+   std::transform(st.uri.begin(),st.uri.end(),st.uri.begin(),[](unsigned char c){return (char)std::tolower(c);});
+-  st.title=pmlmrim::utf8ToMrimText(title);
+-  st.description=pmlmrim::utf8ToMrimText(description);
+-  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st);
++  st.title=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title):pmlmrim::utf8ToMrimText(title);
++  st.description=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(description):pmlmrim::utf8ToMrimText(description);
++  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st,1,m_chatEnabled?20:15);
+   debugLogA("MRIM XStatus: sending status=0x%X uri=%s titleBytes=%u features=0x%X packetBytes=%u", st.status, st.uri.c_str(), (unsigned)st.title.size(), st.features, (unsigned)raw.size());
+   if (!SendPacket(raw)) return false;
+   debugLogA("MRIM XStatus: CHANGE_STATUS sent; server acceptance is not acknowledged by this command");
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/server.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/server.cpp
+@@ -59,6 +59,7 @@
+  }
+  if(p.command==pmlmrim::USER_BLOG_STATUS) {
+   const auto entry=pmlmrim::parseBlogUpdate(p);
++  debugLogA("MRIM microblog: USER_BLOG_STATUS received seq=%u units=%u",p.sequence,(unsigned)entry.text.size());
+   { mir_cslock lock(m_csBlog);
+     m_microblogEntries.push_back({entry.sender,entry.text,entry.postId,entry.timestamp});
+     if (m_microblogEntries.size()>25) m_microblogEntries.erase(m_microblogEntries.begin());
+@@ -74,8 +75,8 @@
+  SendPacket(pmlmrim::makeLogin(++m_seq,email.c_str(),password.c_str(),
+   extended ? 4u : ToMrimStatus(m_iDesiredStatus),
+   extended ? uri.c_str() : "",
+-  extended ? pmlmrim::utf8ToMrimText(title.c_str()) : std::string(),
+-  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string(),m_chatEnabled?20:15));return;}
++  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title.c_str()):pmlmrim::utf8ToMrimText(title.c_str())) : std::string(),
++  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(message.c_str()):pmlmrim::utf8ToMrimText(message.c_str())) : std::string(),m_chatEnabled?20:15));return;}
+  if(p.command==pmlmrim::LOGIN_ACK){MrimX86Trace("LOGIN_ACK (not roster confirmation)");m_online=true;int old=m_iStatus;m_iStatus=m_iDesiredStatus;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return;}
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+@@ -127,10 +128,16 @@
+    } else {
+     db_unset(c,m_szModuleName,"XStatusUri");
+     db_unset(c,m_szModuleName,"XStatusName");
+-    db_unset(c,m_szModuleName,"StatusMsg");
+-     db_unset(c,m_szModuleName,"XStatusMsg");
+-    db_unset(c,"CList","StatusMsg");
+-   }
++    db_unset(c,m_szModuleName,"XStatusMsg");
++    // Plain presence text is independent of the X-status icon.
++    if (entry.status!=pmlmrim::OFFLINE && (!entry.xstatusDescription.empty() || !entry.xstatusTitle.empty())) {
++     const auto& ordinaryText=entry.xstatusDescription.empty()?entry.xstatusTitle:entry.xstatusDescription;
++     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
++     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
++     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++   }
++   ApplyXStatusIcon(c);
+    if (oldIconStatus != getWord(c,"Status",ID_STATUS_OFFLINE) || oldIconActive != getByte(c,"XStatusActive",0) || mir_strcmp(oldIconUri.c_str(), getMStringA(c,"XStatusUri").c_str())) { MrimX86Trace("XICON dispatch (x86 isolated)"); ApplyXStatusIcon(c); }
+    if(!entry.nickname.empty())setWString(c,"Nick",ptrW(mir_utf8decodeW(entry.nickname.c_str())));
+    // x86 group fix: use a stable Unicode name and a group handle.
+@@ -312,10 +319,16 @@
+    } else {
+     db_unset(c,m_szModuleName,"XStatusUri");
+     db_unset(c,m_szModuleName,"XStatusName");
+-    db_unset(c,m_szModuleName,"StatusMsg");
+-     db_unset(c,m_szModuleName,"XStatusMsg");
+-    db_unset(c,"CList","StatusMsg");
+-   }
++    db_unset(c,m_szModuleName,"XStatusMsg");
++    // Plain presence text is independent of the X-status icon.
++    if (s.status!=pmlmrim::OFFLINE && (!s.xstatusDescription.empty() || !s.xstatusTitle.empty())) {
++     const auto& ordinaryText=s.xstatusDescription.empty()?s.xstatusTitle:s.xstatusDescription;
++     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
++     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
++     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++   }
++   ApplyXStatusIcon(c);
+    if (oldIconStatus != getWord(c,"Status",ID_STATUS_OFFLINE) || oldIconActive != getByte(c,"XStatusActive",0) || mir_strcmp(oldIconUri.c_str(), getMStringA(c,"XStatusUri").c_str())) { MrimX86Trace("XICON dispatch (x86 isolated)"); ApplyXStatusIcon(c); }
+   }
+   debugLogA("MRIM presence applied: status=0x%X, xstatus=%s",s.status,s.xstatusUri.c_str());
+@@ -467,7 +480,7 @@
+  while(!m_stop){
+  NETLIBSELECT sel={};sel.dwTimeout=1000;sel.hReadConns[0]=conn;
+  int ready=Netlib_Select(&sel);if(ready<0){debugLogA("MRIM Netlib_Select error, closing connection");break;}
+- if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq)))break;lastPing=time(nullptr);}
++ if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq,m_chatEnabled?20:15)))break;lastPing=time(nullptr);}
+  // Complete orphaned searches even when this server never sends ANKETA_INFO.
+  {
+   std::vector<HANDLE> expired;
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/version.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/version.h
+@@ -2,7 +2,7 @@
+ #define __MAJOR_VERSION 0
+ #define __MINOR_VERSION 1
+ #define __RELEASE_NUM 0
+-#define __BUILD_NUM 0
++#define __BUILD_NUM 1
+ #include <stdver.h>
+ #define __PLUGIN_NAME "PMLMRIM"
+ #define __FILENAME "PMLMRIM.dll"
+--- /dev/null
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/tests/blog_text_test.cpp
+@@ -0,0 +1,36 @@
++#include "mrim_session.h"
++#include "mrim_xstatus_wire.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static std::string raw(const Bytes& b){return std::string(b.begin(),b.end());}
++static Packet msg(uint16_t minor,uint32_t flags,const std::string& text){Packet p;p.minor=minor;p.command=MESSAGE_ACK;put32(p.body,10);put32(p.body,flags);putString(p.body,"person@mail.ru");putString(p.body,text);putString(p.body,"");return p;}
++static Packet presence(uint16_t minor,const std::string& title,const std::string& desc){Packet p;p.minor=minor;p.command=USER_STATUS;put32(p.body,ONLINE);putString(p.body,"STATUS_ONLINE");putString(p.body,title);putString(p.body,desc);putString(p.body,"person@mail.ru");put32(p.body,0x2df);putString(p.body,"client=agent");return p;}
++int main(){
++ const std::string text=u8"Привет, мир! Ёж", cp=utf8ToMrimText(text), le=utf8ToMrimUnicode(text);
++ assert(cp!=text&&le!=text&&mrimTextToUtf8(cp)==text);
++ assert(parseIncomingMessage(msg(15,0,cp)).text==text);
++ assert(parseIncomingMessage(msg(15,0,le)).text==text); // server bridge omits Unicode bit
++ assert(parseIncomingMessage(msg(20,0,le)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00200000,cp)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00100000,le)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00300000,cp)).text==text);
++ assert(parseIncomingMessage(msg(20,0,"test")).text=="test");
++ assert(parseIncomingMessage(msg(20,0,"\xcf\xf0\xe8\xe2\xe5\xf2")).text==u8"Привет");
++ assert(parseIncomingMessage(msg(20,0,utf8ToMrimUnicode(u8"😀"))).text==u8"😀");
++ assert(parseIncomingMessage(msg(20,0x00100000,le+std::string(2,'\0'))).text==text);
++ assert(parseIncomingMessage(msg(15,0," ")).text==" ");
++ assert(parseIncomingMessage(msg(15,8,"AgAAAAEAAABhAgAAAGhp")).text=="hi");
++ bool bad=false;try{parseIncomingMessage(msg(20,0x00100000,std::string("\x00\xd8",2)));}catch(...){bad=true;}assert(bad);
++ for(auto version:{15,20}) for(auto wire:{cp,le}){auto s=parseStatusUpdate(presence(version,wire,wire));assert(s.email=="person@mail.ru"&&s.status==ONLINE&&s.xstatusTitle==text&&s.xstatusDescription==text&&s.userAgent=="client=agent");}
++ Packet r;r.minor=20;r.command=CONTACT_LIST2;put32(r.body,0);put32(r.body,0);putString(r.body,"us");putString(r.body,"uussuussssus");put32(r.body,0);put32(r.body,0);putString(r.body,"person@mail.ru");putString(r.body,"Name");put32(r.body,0);put32(r.body,ONLINE);putString(r.body,"");putString(r.body,"STATUS_ONLINE");putString(r.body,le);putString(r.body,cp);put32(r.body,0x2df);putString(r.body,"agent");auto list=parseRoster(r);assert(list.size()==1&&list[0].xstatusTitle==text&&list[0].xstatusDescription==text);
++ Packet p;auto post=makeMicroblogPost(9,L"Привет");assert(decodeOne(post,p)&&post.empty()&&p.minor==20&&p.command==CHANGE_USER_BLOG_STATUS&&p.sequence==9);Bytes expected;put32(expected,1);putString(expected,utf8ToMrimUnicode(u8"Привет"));assert(p.body==expected);
++ post=makeMicroblogPost(10,L"😀");assert(decodeOne(post,p)&&p.body.size()==12&&p.body[4]==4&&p.body[8]==0x3d&&p.body[9]==0xd8&&p.body[10]==0&&p.body[11]==0xde);
++ post=makeMicroblogPost(11,std::wstring(160,L'a'));assert(decodeOne(post,p)&&p.body.size()==328);
++ bad=false;try{makeMicroblogPost(12,std::wstring(161,L'a'));}catch(...){bad=true;}assert(bad);
++ bad=false;try{makeMicroblogPost(13,std::wstring(1,wchar_t(0xd800)));}catch(...){bad=true;}assert(bad);
++ Packet n;n.command=USER_BLOG_STATUS;n.minor=20;put32(n.body,1);putString(n.body,"person@mail.ru");put32(n.body,5);put32(n.body,1);put32(n.body,123);putString(n.body,utf8ToMrimUnicode(u8"Привет"));putString(n.body,"");auto blog=parseBlogUpdate(n);assert(blog.sender=="person@mail.ru"&&blog.postId==0x100000005ull&&blog.timestamp==123&&blog.text==L"Привет");
++ auto old=makeHello(1);assert(decodeOne(old,p)&&p.minor==15);auto modern=makeHello(1,20);assert(decodeOne(modern,p)&&p.minor==20);old=makePing(2);assert(decodeOne(old,p)&&p.minor==15);modern=makePing(2,20);assert(decodeOne(modern,p)&&p.minor==20);old=makeStatus(3,AWAY);assert(decodeOne(old,p)&&p.body.size()==4&&p.minor==15);modern=makeStatus(3,AWAY,20);assert(decodeOne(modern,p)&&p.minor==20&&p.body.size()>4);
++ pmlmrim_xstatus::State st;st.status=4;st.uri="status_16";st.title=le;st.description=le;modern=pmlmrim_xstatus::makeChangePacket(4,st,1,20);assert(decodeOne(modern,p)&&p.minor==20);
++ std::cout<<"MRIM message, presence, microblog and session version tests passed\n";
++}
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/res/resource.rc
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/res/resource.rc
+@@ -21,7 +21,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+- CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
++ CONTROL "Conferences / microblog (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDD_OPTIONS DIALOGEX 0,0,190,158
+ STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD
+@@ -42,7 +42,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+- CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
++ CONTROL "Conferences / microblog (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDI_PMLMRIM ICON "pmlmrim.ico"
+ 
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -33,8 +33,7 @@
+  return out;
+ }
+ }
+-// MRIM 1.13 uses CP1251 for UNICODE_STRING unless UTF16CAPABLE was negotiated.
+-// This client does not negotiate UTF16CAPABLE, so UTF-16LE would corrupt Cyrillic.
++// Legacy MRIM strings use CP1251. User text is decoded separately below.
+ std::string mrimTextToUtf8(const std::string& raw) {
+ #ifdef _WIN32
+  if(raw.empty()) return {};
+@@ -45,11 +44,12 @@
+  std::string out(len,'\0'); WideCharToMultiByte(CP_UTF8,0,wide.data(),n,&out[0],len,nullptr,nullptr);
+  return out;
+ #else
+- return raw; // Windows Miranda build uses Win32 conversion above.
++ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
++ std::string le; for(unsigned char c:raw){uint16_t u=c<128?c:cp1251[c-128];le.push_back(char(u));le.push_back(char(u>>8));}
++ return utf16leToUtf8(le);
+ #endif
+ }
+-// Optional UTF-16LE conversion helper. Do not use for extended statuses
+-// unless UTF16CAPABLE was negotiated; this client currently uses CP1251.
++// UTF-16LE encoding for the explicitly selected modern MRIM mode.
+ std::string utf8ToMrimUnicode(const std::string& text) {
+ #ifdef _WIN32
+  if (text.empty()) return {};
+@@ -61,7 +61,7 @@
+  for (int i=0;i<n;++i) {result[size_t(i)*2]=char(wide[i]&0xff);result[size_t(i)*2+1]=char(wide[i]>>8);}
+  return result;
+ #else
+- return text;
++ return utf8ToUtf16le(text);
+ #endif
+ }
+ std::string utf8ToMrimText(const std::string& text) {
+@@ -80,9 +80,57 @@
+   throw std::runtime_error("CP1251 conversion failed");
+  return out;
+ #else
++ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
++ auto le=utf8ToUtf16le(text);std::string result;
++ for(size_t i=0;i<le.size();i+=2){uint16_t u=uint8_t(le[i])|(uint16_t(uint8_t(le[i+1]))<<8);if(u<128){result.push_back(char(u));continue;}size_t k=0;while(k<128 && (cp1251[k]!=u || u==0xfffd))++k;if(k==128)throw std::runtime_error("text not representable in CP1251");result.push_back(char(k+128));}
++ return result;
++#endif
++}
++// For servers mixing legacy and modern clients, only override legacy encoding
++// when the byte pattern is strongly indicative of UTF-16LE (ASCII/Cyrillic).
++// A genuine CP1251 string must not be interpreted as UTF-16 just because its length is even.
++static bool looksLikeUtf16(const std::string& raw) {
++ if(raw.empty() || raw.size()%2) return false;
++ size_t strong=0;
++ for(size_t i=0;i<raw.size();i+=2){
++  unsigned lo=uint8_t(raw[i]), hi=uint8_t(raw[i+1]);
++  if(hi==0 && (lo>=0x20 || lo==9 || lo==10 || lo==13)) ++strong;
++  else if(hi==4 && lo>=0x01 && lo<=0xFF) ++strong;
++  else if(hi>=0xd8 && hi<=0xdb && i+3<raw.size() && uint8_t(raw[i+3])>=0xdc && uint8_t(raw[i+3])<=0xdf) return true;
++  else if(hi==0 && lo==0 && i+2==raw.size()) ++strong;
++ }
++ return strong!=0 && strong >= (raw.size()/2+1)/2;
++}
++static std::string decodeUtf16Text(std::string raw) {
++ // Some legacy bridges include a final NUL in a length-prefixed string.
++ while(raw.size()>=2 && raw[raw.size()-1]==0 && raw[raw.size()-2]==0) raw.resize(raw.size()-2);
++ auto text=utf16leToUtf8(raw);
++ for(unsigned char ch:text) if(ch<0x20 && ch!=9 && ch!=10 && ch!=13)
++  throw std::runtime_error("control byte in MRIM Unicode text");
+  return text;
+-#endif
+-}
++}
++static std::string decodeUserText(const std::string& raw, uint16_t minor, bool explicitUnicode=false, bool explicitLegacy=false) {
++ if(raw.empty()) return {};
++ if(explicitLegacy) return mrimTextToUtf8(raw);
++ if(explicitUnicode) return decodeUtf16Text(raw);
++ if(looksLikeUtf16(raw)) {try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* unmarked legacy text */ }}
++ // Modern unflagged fields normally use UTF-16LE. Preserve common
++ // unmarked CP1251/ASCII from legacy bridges, rather than turning pairs of
++ // printable bytes into unrelated Unicode characters. Ambiguous byte pairs
++ // cannot be resolved perfectly without an encoding flag.
++ bool legacyText=true;
++ for(unsigned char ch:raw) {
++  if(ch==9 || ch==10 || ch==13 || (ch>=0x20 && ch<0x7f) || ch>=0xc0 || ch==0xa8 || ch==0xb8) continue;
++  legacyText=false;break;
++ }
++ if(minor>=16 && !legacyText && raw.size()%2==0) {
++  try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* invalid guess */ }
++ }
++ // A single trailing legacy C string terminator is not part of the message.
++ if(!raw.empty() && raw.back()==0) return mrimTextToUtf8(raw.substr(0,raw.size()-1));
++ return mrimTextToUtf8(raw);
++}
++
+ HelloAck parseHelloAck(const Packet& p){if(p.command!=HELLO_ACK)throw std::runtime_error("expected HELLO_ACK");size_t i=0;return {u32(p.body,i)};}
+ StatusUpdate parseStatusUpdate(const Packet& p){
+  if(p.command!=USER_STATUS)throw std::runtime_error("expected USER_STATUS");
+@@ -97,7 +145,7 @@
+    const std::string description=str(p.body,i);
+    std::string email=str(p.body,i);
+    if(email.find('@')==std::string::npos)throw std::runtime_error("invalid extended presence address");
+-   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=mrimTextToUtf8(title); s.xstatusDescription=mrimTextToUtf8(description);
++   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=decodeUserText(title,p.minor); s.xstatusDescription=decodeUserText(description,p.minor);
+    // The capabilities field on known MRIM servers is a uint32, but
+    // some implementations wrap those four bytes in an LPS. Accept both.
+    if(i<p.body.size()) {
+@@ -168,7 +216,10 @@
+  m.rawTextBytes=rawText.size();
+  // MRIM v1.16 flag: some peers send UTF-16LE even if our own login uses CP1251.
+  // The Unicode message flag applies to the message body, not to sender or RTF.
+- m.text=((m.flags&0x00100000u) || (p.minor>=20 && isChatAddress(m.sender) && !(m.flags&0x00200000u)))?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
++ // Authorization payloads are normally ASCII Base64, not UTF-16 text.
++ const bool legacy=(m.flags&0x00200000u)!=0;
++ const bool unicode=(m.flags&0x00100000u)!=0 || (p.minor>=20 && isChatAddress(m.sender));
++ m.text=decodeUserText(rawText,p.minor,unicode && !(m.flags&8u),legacy);
+  std::string rawRtf=str(p.body,i);
+  m.rawRtfBytes=rawRtf.size();
+  if(m.flags&8u){auto reason=decodeAuthReason(m.text,p.minor>=17 && !(m.flags&0x00200000u));if(reason==m.text && !rawRtf.empty()) {auto decoded=decodeAuthReason(rawRtf,p.minor>=17 && !(m.flags&0x00200000u));if(decoded!=rawRtf)reason=decoded;}m.text=reason;}
+@@ -274,7 +325,7 @@
+     if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=decodeUserText(value,p.minor);else if(k==9)contact->xstatusDescription=decodeUserText(value,p.minor);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.cpp
+@@ -32,12 +32,63 @@
+  putString(p.body,uri.empty() ? (status==AWAY ? "STATUS_AWAY" : "STATUS_ONLINE") : uri);
+  putString(p.body,title); putString(p.body,description);
+  put32(p.body,0x02DFu); // capabilities are UL in LOGIN2, unlike CHANGE_STATUS
+- putString(p.body,"client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
++ putString(p.body,minor>=20 ? "client=\"pmlmrim\" version=\"5.5\" build=\"2000\"" : "client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
+  if(minor>=16)putString(p.body,"ru");
+  if(minor>=20){putString(p.body,"");putString(p.body,"");}
+- putString(p.body,"MRA 5.0 (build 2000);");
++ putString(p.body,minor>=20 ? "MRA 5.5 (build 2000);" : "MRA 5.0 (build 2000);");
+  return encode(p);
+ }
+-Bytes makeStatus(uint32_t seq,uint32_t status) { Packet p; p.sequence=seq; p.command=CHANGE_STATUS; put32(p.body,status); return encode(p); }
+-Bytes makePing(uint32_t seq) { Packet p; p.sequence=seq; p.command=PING; return encode(p); }
++Bytes makeStatus(uint32_t seq,uint32_t status,uint16_t minor) {
++ Packet p; p.minor=minor; p.sequence=seq; p.command=CHANGE_STATUS; put32(p.body,status);
++ if(minor>=20){putString(p.body,status==AWAY?"STATUS_AWAY":"STATUS_ONLINE");putString(p.body,"");putString(p.body,"");put32(p.body,4);put32(p.body,0x02dfu);}
++ return encode(p);
+ }
++Bytes makePing(uint32_t seq,uint16_t minor) { Packet p; p.minor=minor; p.sequence=seq; p.command=PING; return encode(p); }
++Bytes makeMicroblogPost(uint32_t seq, const std::wstring& text) {
++ Bytes utf16;
++ for(size_t i=0;i<text.size();++i){
++  uint32_t c=uint32_t(text[i]);
++  if(c>=0xd800 && c<=0xdbff){
++   if(i+1>=text.size() || uint32_t(text[i+1])<0xdc00 || uint32_t(text[i+1])>0xdfff)throw std::runtime_error("invalid microblog surrogate");
++   put16(utf16,uint16_t(c));put16(utf16,uint16_t(text[++i]));
++  } else if(c>=0xdc00 && c<=0xdfff)throw std::runtime_error("invalid microblog surrogate");
++  else if(c<=0xffff)put16(utf16,uint16_t(c));
++  else if(c<=0x10ffff){c-=0x10000;put16(utf16,uint16_t(0xd800+(c>>10)));put16(utf16,uint16_t(0xdc00+(c&1023)));}
++  else throw std::runtime_error("invalid microblog character");
++ }
++ if(utf16.empty() || utf16.size()>320)throw std::length_error("Microblog maximum 160 UTF-16 code units");
++ Packet p; p.minor=20; p.sequence=seq; p.command=CHANGE_USER_BLOG_STATUS;
++ put32(p.body,1);put32(p.body,uint32_t(utf16.size()));p.body.insert(p.body.end(),utf16.begin(),utf16.end());
++ return encode(p);
++}
++
++BlogUpdate parseBlogUpdate(const Packet& packet) {
++ if(packet.command != USER_BLOG_STATUS) throw std::runtime_error("not a microblog notification");
++ const Bytes& body=packet.body; size_t pos=0;
++ auto get32 = [&]() -> uint32_t {
++  if (pos > body.size() || body.size()-pos < 4) throw std::runtime_error("truncated microblog");
++  const uint32_t v=rd32(body.data()+pos);pos+=4;return v;
++ };
++ auto getBytes = [&]() -> std::string {
++  const uint32_t len=get32();
++  if(len>8192 || pos>body.size() || len>body.size()-pos)
++   throw std::runtime_error("invalid microblog string length");
++  const std::string r(reinterpret_cast<const char*>(body.data()+pos),len);
++  pos+=len;return r;
++ };
++ (void)get32(); // flags
++ BlogUpdate update;
++ update.sender=getBytes();
++ update.postId=uint64_t(get32());
++ update.postId |= uint64_t(get32())<<32;
++ update.timestamp=get32();
++ const std::string raw=getBytes();
++ if(raw.size()%2 || raw.size()>2048) throw std::runtime_error("invalid UTF-16LE blog text");
++ for(size_t i=0;i<raw.size();i+=2) {
++  const uint16_t chr=uint8_t(raw[i]) | (uint16_t(uint8_t(raw[i+1]))<<8);
++  update.text.push_back(wchar_t(chr));
++ }
++ return update;
++}
++
++}
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
+@@ -8,7 +8,7 @@
+ using Bytes = std::vector<uint8_t>;
+ constexpr uint32_t MAGIC = 0xDEADBEEF;
+ constexpr size_t HEADER_SIZE = 44;
+-enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, MODIFY_CONTACT=0x101B, MODIFY_CONTACT_ACK=0x101C, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022 };
++enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, MODIFY_CONTACT=0x101B, MODIFY_CONTACT_ACK=0x101C, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022, CHANGE_USER_BLOG_STATUS=0x1064, USER_BLOG_STATUS=0x1063 };
+ enum Status : uint32_t { OFFLINE=0, ONLINE=1, AWAY=2, INVISIBLE=0x80000001u };
+ struct Packet { uint16_t major=1, minor=15; uint32_t sequence=0, command=0; Bytes body; };
+ void put16(Bytes&, uint16_t);
+@@ -19,6 +19,10 @@
+ Bytes makeHello(uint32_t sequence, uint16_t minor=15);
+ Bytes makeLogin(uint32_t sequence, const std::string& email, const std::string& password, uint32_t status=ONLINE,
+  const std::string& uri = {}, const std::string& title = {}, const std::string& description = {}, uint16_t minor=15);
+-Bytes makeStatus(uint32_t sequence, uint32_t status);
+-Bytes makePing(uint32_t sequence);
++Bytes makeStatus(uint32_t sequence, uint32_t status, uint16_t minor=15);
++Bytes makePing(uint32_t sequence, uint16_t minor=15);
++// MRIM 1.20+ microblog; UTF-16LE, at most 160 UTF-16 code units.
++Bytes makeMicroblogPost(uint32_t sequence, const std::wstring& text);
++struct BlogUpdate { std::string sender; uint64_t postId=0; uint32_t timestamp=0; std::wstring text; };
++BlogUpdate parseBlogUpdate(const Packet& packet);
+ }
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_xstatus_wire.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_xstatus_wire.h
+@@ -12,7 +12,7 @@
+ inline uint32_t read32(const Bytes& b,size_t& p){if(p>b.size()||b.size()-p<4)throw std::runtime_error("truncated u32");uint32_t v=uint32_t(b[p])|(uint32_t(b[p+1])<<8)|(uint32_t(b[p+2])<<16)|(uint32_t(b[p+3])<<24);p+=4;return v;}
+ inline std::string readstr(const Bytes& b,size_t& p){uint32_t n=read32(b,p);if(n>1048576||p>b.size()||n>b.size()-p)throw std::runtime_error("invalid string");std::string s(b.begin()+p,b.begin()+p+n);p+=n;return s;}
+ // Strings are pre-encoded according to negotiated capabilities. PMLMRIM
+-// currently sends CP1251 title/description (no UTF16CAPABLE negotiation).
++// sends CP1251 in legacy mode and UTF-16LE in opt-in MRIM 1.20 mode.
+ inline Bytes makeChangeBody(const State& s){Bytes b;u32(b,s.status);str(b,s.uri);str(b,s.title);str(b,s.description);Bytes featureBytes;u32(featureBytes,s.features);u32(b,4);b.insert(b.end(),featureBytes.begin(),featureBytes.end());return b;}
+ // Wrap the extended body into a standard 44-byte MRIM packet with caller-selected
+ // protocol version. The caller must only use this with negotiated 1.15+ peers.
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.cpp
+@@ -156,6 +156,8 @@
+  g_mrimXAccounts.push_back(this);
+ #endif
+  CreateProtoService("/ChooseXStatus", &CMrimProto::OnChooseXStatus);
++ CreateProtoService("/PublishMicroblog", &CMrimProto::OnPublishMicroblog);
++ CreateProtoService("/ShowMicroblogs", &CMrimProto::OnShowMicroblogs);
+  CreateProtoService(PS_GETAVATARCAPS, &CMrimProto::OnAvatarCaps);
+  CreateProtoService(PS_GETAVATARINFO, &CMrimProto::OnGetAvatarInfo);
+  HookProtoEvent(ME_CLIST_PREBUILDSTATUSMENU, &CMrimProto::OnPreBuildStatusMenu);
+@@ -346,6 +348,53 @@
+  return true;
+ }
+ 
++INT_PTR __cdecl CMrimProto::OnPublishMicroblog(WPARAM, LPARAM)
++{
++ HWND owner = GetForegroundWindow();
++ if (!m_online) {
++  MessageBoxW(owner, L"Сначала подключитесь к MRIM.", L"PMLMRIM", MB_ICONINFORMATION);
++  return 0;
++ }
++ if (!m_chatEnabled) {
++  MessageBoxW(owner, L"Для микроблога требуется MRIM 1.20. Включите в настройках аккаунта Conferences / microblog (MRIM 1.20), переподключитесь и повторите публикацию.", L"PMLMRIM", MB_ICONINFORMATION);
++  return 0;
++ }
++ std::wstring text;
++ if (!MrimAskStatusMessage(owner, L"Микроблог (до 160 символов):", text)) return 0;
++ if (text.empty() || text.size() > 160) {
++  MessageBoxW(owner, L"Длина сообщения: от 1 до 160 символов UTF-16.", L"PMLMRIM", MB_ICONWARNING);
++  return 0;
++ }
++ try {
++  const auto seq=++m_seq;
++  if (!SendPacket(pmlmrim::makeMicroblogPost(seq, text)))
++   MessageBoxW(owner, L"Не удалось отправить запись.", L"PMLMRIM", MB_ICONWARNING);
++  else {
++   debugLogA("MRIM microblog: CHANGE_USER_BLOG_STATUS sent seq=%u units=%u",seq,(unsigned)text.size());
++   MessageBoxW(owner, L"Запрос публикации отправлен. Проверьте запись на другом клиенте.", L"PMLMRIM", MB_ICONINFORMATION);
++  }
++ } catch (...) {
++  MessageBoxW(owner, L"Ошибка формирования микроблога.", L"PMLMRIM", MB_ICONWARNING);
++ }
++ return 0;
++}
++
++INT_PTR __cdecl CMrimProto::OnShowMicroblogs(WPARAM, LPARAM)
++{
++ std::vector<MicroblogEntry> entries;
++ { mir_cslock lock(m_csBlog); entries=m_microblogEntries; }
++ std::wstring feed;
++ if (entries.empty()) feed=L"Пока нет полученных записей микроблога.";
++ else for (auto it=entries.rbegin(); it!=entries.rend(); ++it) {
++  const auto sender=ptrW(mir_utf8decodeW(it->sender.c_str()));
++  feed+=sender ? sender.get() : L"(неизвестный контакт)";
++  feed+=L": ";feed+=it->text;feed+=L"\r\n\r\n";
++  if (feed.size()>15000) break;
++ }
++ MessageBoxW(GetForegroundWindow(),feed.c_str(),L"PMLMRIM — микроблог",MB_ICONINFORMATION);
++ return 0;
++}
++
+ void CMrimProto::EnsureXStatusMenu()
+ {
+  if (m_hXStatusMenu) return;
+@@ -364,6 +413,20 @@
+  item.name.w = const_cast<wchar_t*>(m_xStatusMenuLabel.c_str()); // Miranda 0.96.7 CMenuItem expects mutable pointer
+  item.position = 200100;
+  m_hXStatusMenu = Menu_AddProtoMenuItem(&item, m_szModuleName);
++ CMenuItem blog(&g_plugin);
++ blog.root = root;
++ blog.pszService = "/PublishMicroblog";
++ blog.flags |= CMIF_UNICODE;
++ blog.name.w = const_cast<wchar_t*>(L"Микроблог: опубликовать...");
++ blog.position = 200101;
++ m_hMicroblogMenu = Menu_AddProtoMenuItem(&blog, m_szModuleName);
++ CMenuItem feed(&g_plugin);
++ feed.root=root;
++ feed.pszService="/ShowMicroblogs";
++ feed.flags |= CMIF_UNICODE;
++ feed.name.w=const_cast<wchar_t*>(L"Микроблог: последние записи...");
++ feed.position=200102;
++ Menu_AddProtoMenuItem(&feed, m_szModuleName);
+ }
+ int __cdecl CMrimProto::OnPreBuildStatusMenu(WPARAM, LPARAM)
+ {
+@@ -761,7 +824,7 @@
+    const auto title=getMStringA("XStatusRequestedTitle");
+    const auto message=getMStringA("XStatusRequestedMessage");
+    SetExtendedStatus(requestedUri.c_str(),title.c_str(),message.c_str());
+-  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s)));
++  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s),m_chatEnabled?20:15));
+   ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
+  if(IsStatusConnecting(m_iStatus))return 0;
+  if(getMStringA("Email").IsEmpty()||getMStringA("Password").IsEmpty()){ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_BADUSERID);return 0;}
+@@ -778,9 +841,9 @@
+   st.uri=uri;
+   // Agent and Renaissance peers announce X-status identifiers in lower case.
+   std::transform(st.uri.begin(),st.uri.end(),st.uri.begin(),[](unsigned char c){return (char)std::tolower(c);});
+-  st.title=pmlmrim::utf8ToMrimText(title);
+-  st.description=pmlmrim::utf8ToMrimText(description);
+-  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st);
++  st.title=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title):pmlmrim::utf8ToMrimText(title);
++  st.description=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(description):pmlmrim::utf8ToMrimText(description);
++  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st,1,m_chatEnabled?20:15);
+   debugLogA("MRIM XStatus: sending status=0x%X uri=%s titleBytes=%u features=0x%X packetBytes=%u", st.status, st.uri.c_str(), (unsigned)st.title.size(), st.features, (unsigned)raw.size());
+   if (!SendPacket(raw)) return false;
+   debugLogA("MRIM XStatus: CHANGE_STATUS sent; server acceptance is not acknowledged by this command");
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.h
+@@ -60,6 +60,12 @@
+  INT_PTR __cdecl OnJoinChat(WPARAM,LPARAM);
+  std::map<uint32_t,std::string> m_chatCreates, m_chatJoins;
+  HGENMENU m_hXStatusMenu = nullptr;
++ HGENMENU m_hMicroblogMenu = nullptr;
++ INT_PTR __cdecl OnPublishMicroblog(WPARAM, LPARAM);
++ INT_PTR __cdecl OnShowMicroblogs(WPARAM, LPARAM);
++ struct MicroblogEntry { std::string sender; std::wstring text; uint64_t id; uint32_t when; };
++ mir_cs m_csBlog;
++ std::vector<MicroblogEntry> m_microblogEntries;
+  std::wstring m_xStatusMenuLabel;
+  void EnsureXStatusMenu();
+  void ApplyXStatusIcon(MCONTACT);
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/server.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/server.cpp
+@@ -56,6 +56,17 @@
+   HandleFileOfferAck(pmlmrim::parseFileOfferAck(p));
+   return;
+  }
++ if(p.command==pmlmrim::USER_BLOG_STATUS) {
++  const auto entry=pmlmrim::parseBlogUpdate(p);
++  debugLogA("MRIM microblog: USER_BLOG_STATUS received seq=%u units=%u",p.sequence,(unsigned)entry.text.size());
++  { mir_cslock lock(m_csBlog);
++    m_microblogEntries.push_back({entry.sender,entry.text,entry.postId,entry.timestamp});
++    if (m_microblogEntries.size()>25) m_microblogEntries.erase(m_microblogEntries.begin());
++  }
++  auto c=FindContact(entry.sender.c_str());
++  if(c) setWString(c,"LastMicroblog",entry.text.c_str());
++  return;
++ }
+  if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");ResetRosterTracking(DeleteQueueKey());auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
+  const auto title=getMStringA("XStatusRequestedTitle");
+  const auto message=getMStringA("XStatusRequestedMessage");
+@@ -63,8 +74,8 @@
+  SendPacket(pmlmrim::makeLogin(++m_seq,email.c_str(),password.c_str(),
+   extended ? 4u : ToMrimStatus(m_iDesiredStatus),
+   extended ? uri.c_str() : "",
+-  extended ? pmlmrim::utf8ToMrimText(title.c_str()) : std::string(),
+-  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string(),m_chatEnabled?20:15));return;}
++  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title.c_str()):pmlmrim::utf8ToMrimText(title.c_str())) : std::string(),
++  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(message.c_str()):pmlmrim::utf8ToMrimText(message.c_str())) : std::string(),m_chatEnabled?20:15));return;}
+  if(p.command==pmlmrim::LOGIN_ACK){MrimX86Trace("LOGIN_ACK (not roster confirmation)");m_online=true;int old=m_iStatus;m_iStatus=m_iDesiredStatus;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return;}
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+@@ -116,10 +127,16 @@
+    } else {
+     db_unset(c,m_szModuleName,"XStatusUri");
+     db_unset(c,m_szModuleName,"XStatusName");
+-    db_unset(c,m_szModuleName,"StatusMsg");
+-     db_unset(c,m_szModuleName,"XStatusMsg");
+-    db_unset(c,"CList","StatusMsg");
+-   }
++    db_unset(c,m_szModuleName,"XStatusMsg");
++    // Plain presence text is independent of the X-status icon.
++    if (entry.status!=pmlmrim::OFFLINE && (!entry.xstatusDescription.empty() || !entry.xstatusTitle.empty())) {
++     const auto& ordinaryText=entry.xstatusDescription.empty()?entry.xstatusTitle:entry.xstatusDescription;
++     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
++     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
++     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++   }
++   ApplyXStatusIcon(c);
+    if (oldIconStatus != getWord(c,"Status",ID_STATUS_OFFLINE) || oldIconActive != getByte(c,"XStatusActive",0) || mir_strcmp(oldIconUri.c_str(), getMStringA(c,"XStatusUri").c_str())) { MrimX86Trace("XICON dispatch (x86 isolated)"); ApplyXStatusIcon(c); }
+    if(!entry.nickname.empty())setWString(c,"Nick",ptrW(mir_utf8decodeW(entry.nickname.c_str())));
+    // x86 group fix: use a stable Unicode name and a group handle.
+@@ -301,10 +318,16 @@
+    } else {
+     db_unset(c,m_szModuleName,"XStatusUri");
+     db_unset(c,m_szModuleName,"XStatusName");
+-    db_unset(c,m_szModuleName,"StatusMsg");
+-     db_unset(c,m_szModuleName,"XStatusMsg");
+-    db_unset(c,"CList","StatusMsg");
+-   }
++    db_unset(c,m_szModuleName,"XStatusMsg");
++    // Plain presence text is independent of the X-status icon.
++    if (s.status!=pmlmrim::OFFLINE && (!s.xstatusDescription.empty() || !s.xstatusTitle.empty())) {
++     const auto& ordinaryText=s.xstatusDescription.empty()?s.xstatusTitle:s.xstatusDescription;
++     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
++     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
++     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++   }
++   ApplyXStatusIcon(c);
+    if (oldIconStatus != getWord(c,"Status",ID_STATUS_OFFLINE) || oldIconActive != getByte(c,"XStatusActive",0) || mir_strcmp(oldIconUri.c_str(), getMStringA(c,"XStatusUri").c_str())) { MrimX86Trace("XICON dispatch (x86 isolated)"); ApplyXStatusIcon(c); }
+   }
+   debugLogA("MRIM presence applied: status=0x%X, xstatus=%s",s.status,s.xstatusUri.c_str());
+@@ -418,7 +441,7 @@
+  while(!m_stop){
+  NETLIBSELECT sel={};sel.dwTimeout=1000;sel.hReadConns[0]=conn;
+  int ready=Netlib_Select(&sel);if(ready<0){debugLogA("MRIM Netlib_Select error, closing connection");break;}
+- if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq)))break;lastPing=time(nullptr);}
++ if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq,m_chatEnabled?20:15)))break;lastPing=time(nullptr);}
+  // Complete orphaned searches even when this server never sends ANKETA_INFO.
+  {
+   std::vector<HANDLE> expired;
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/version.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/version.h
+@@ -2,7 +2,7 @@
+ #define __MAJOR_VERSION 0
+ #define __MINOR_VERSION 1
+ #define __RELEASE_NUM 0
+-#define __BUILD_NUM 0
++#define __BUILD_NUM 1
+ #include <stdver.h>
+ #define __PLUGIN_NAME "PMLMRIM"
+ #define __FILENAME "PMLMRIM.dll"
+--- /dev/null
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/tests/blog_text_test.cpp
+@@ -0,0 +1,36 @@
++#include "mrim_session.h"
++#include "mrim_xstatus_wire.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static std::string raw(const Bytes& b){return std::string(b.begin(),b.end());}
++static Packet msg(uint16_t minor,uint32_t flags,const std::string& text){Packet p;p.minor=minor;p.command=MESSAGE_ACK;put32(p.body,10);put32(p.body,flags);putString(p.body,"person@mail.ru");putString(p.body,text);putString(p.body,"");return p;}
++static Packet presence(uint16_t minor,const std::string& title,const std::string& desc){Packet p;p.minor=minor;p.command=USER_STATUS;put32(p.body,ONLINE);putString(p.body,"STATUS_ONLINE");putString(p.body,title);putString(p.body,desc);putString(p.body,"person@mail.ru");put32(p.body,0x2df);putString(p.body,"client=agent");return p;}
++int main(){
++ const std::string text=u8"Привет, мир! Ёж", cp=utf8ToMrimText(text), le=utf8ToMrimUnicode(text);
++ assert(cp!=text&&le!=text&&mrimTextToUtf8(cp)==text);
++ assert(parseIncomingMessage(msg(15,0,cp)).text==text);
++ assert(parseIncomingMessage(msg(15,0,le)).text==text); // server bridge omits Unicode bit
++ assert(parseIncomingMessage(msg(20,0,le)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00200000,cp)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00100000,le)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00300000,cp)).text==text);
++ assert(parseIncomingMessage(msg(20,0,"test")).text=="test");
++ assert(parseIncomingMessage(msg(20,0,"\xcf\xf0\xe8\xe2\xe5\xf2")).text==u8"Привет");
++ assert(parseIncomingMessage(msg(20,0,utf8ToMrimUnicode(u8"😀"))).text==u8"😀");
++ assert(parseIncomingMessage(msg(20,0x00100000,le+std::string(2,'\0'))).text==text);
++ assert(parseIncomingMessage(msg(15,0," ")).text==" ");
++ assert(parseIncomingMessage(msg(15,8,"AgAAAAEAAABhAgAAAGhp")).text=="hi");
++ bool bad=false;try{parseIncomingMessage(msg(20,0x00100000,std::string("\x00\xd8",2)));}catch(...){bad=true;}assert(bad);
++ for(auto version:{15,20}) for(auto wire:{cp,le}){auto s=parseStatusUpdate(presence(version,wire,wire));assert(s.email=="person@mail.ru"&&s.status==ONLINE&&s.xstatusTitle==text&&s.xstatusDescription==text&&s.userAgent=="client=agent");}
++ Packet r;r.minor=20;r.command=CONTACT_LIST2;put32(r.body,0);put32(r.body,0);putString(r.body,"us");putString(r.body,"uussuussssus");put32(r.body,0);put32(r.body,0);putString(r.body,"person@mail.ru");putString(r.body,"Name");put32(r.body,0);put32(r.body,ONLINE);putString(r.body,"");putString(r.body,"STATUS_ONLINE");putString(r.body,le);putString(r.body,cp);put32(r.body,0x2df);putString(r.body,"agent");auto list=parseRoster(r);assert(list.size()==1&&list[0].xstatusTitle==text&&list[0].xstatusDescription==text);
++ Packet p;auto post=makeMicroblogPost(9,L"Привет");assert(decodeOne(post,p)&&post.empty()&&p.minor==20&&p.command==CHANGE_USER_BLOG_STATUS&&p.sequence==9);Bytes expected;put32(expected,1);putString(expected,utf8ToMrimUnicode(u8"Привет"));assert(p.body==expected);
++ post=makeMicroblogPost(10,L"😀");assert(decodeOne(post,p)&&p.body.size()==12&&p.body[4]==4&&p.body[8]==0x3d&&p.body[9]==0xd8&&p.body[10]==0&&p.body[11]==0xde);
++ post=makeMicroblogPost(11,std::wstring(160,L'a'));assert(decodeOne(post,p)&&p.body.size()==328);
++ bad=false;try{makeMicroblogPost(12,std::wstring(161,L'a'));}catch(...){bad=true;}assert(bad);
++ bad=false;try{makeMicroblogPost(13,std::wstring(1,wchar_t(0xd800)));}catch(...){bad=true;}assert(bad);
++ Packet n;n.command=USER_BLOG_STATUS;n.minor=20;put32(n.body,1);putString(n.body,"person@mail.ru");put32(n.body,5);put32(n.body,1);put32(n.body,123);putString(n.body,utf8ToMrimUnicode(u8"Привет"));putString(n.body,"");auto blog=parseBlogUpdate(n);assert(blog.sender=="person@mail.ru"&&blog.postId==0x100000005ull&&blog.timestamp==123&&blog.text==L"Привет");
++ auto old=makeHello(1);assert(decodeOne(old,p)&&p.minor==15);auto modern=makeHello(1,20);assert(decodeOne(modern,p)&&p.minor==20);old=makePing(2);assert(decodeOne(old,p)&&p.minor==15);modern=makePing(2,20);assert(decodeOne(modern,p)&&p.minor==20);old=makeStatus(3,AWAY);assert(decodeOne(old,p)&&p.body.size()==4&&p.minor==15);modern=makeStatus(3,AWAY,20);assert(decodeOne(modern,p)&&p.minor==20&&p.body.size()>4);
++ pmlmrim_xstatus::State st;st.status=4;st.uri="status_16";st.title=le;st.description=le;modern=pmlmrim_xstatus::makeChangePacket(4,st,1,20);assert(decodeOne(modern,p)&&p.minor==20);
++ std::cout<<"MRIM message, presence, microblog and session version tests passed\n";
++}
+--- a/x64/0.96.7/protocols/PMLMRIM/res/resource.rc
++++ b/x64/0.96.7/protocols/PMLMRIM/res/resource.rc
+@@ -21,7 +21,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+- CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
++ CONTROL "Conferences / microblog (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDD_OPTIONS DIALOGEX 0,0,190,158
+ STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD
+@@ -42,7 +42,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+- CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
++ CONTROL "Conferences / microblog (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDI_PMLMRIM ICON "pmlmrim.ico"
+ 
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -33,8 +33,7 @@
+  return out;
+ }
+ }
+-// MRIM 1.13 uses CP1251 for UNICODE_STRING unless UTF16CAPABLE was negotiated.
+-// This client does not negotiate UTF16CAPABLE, so UTF-16LE would corrupt Cyrillic.
++// Legacy MRIM strings use CP1251. User text is decoded separately below.
+ std::string mrimTextToUtf8(const std::string& raw) {
+ #ifdef _WIN32
+  if(raw.empty()) return {};
+@@ -45,11 +44,12 @@
+  std::string out(len,'\0'); WideCharToMultiByte(CP_UTF8,0,wide.data(),n,&out[0],len,nullptr,nullptr);
+  return out;
+ #else
+- return raw; // Windows Miranda build uses Win32 conversion above.
++ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
++ std::string le; for(unsigned char c:raw){uint16_t u=c<128?c:cp1251[c-128];le.push_back(char(u));le.push_back(char(u>>8));}
++ return utf16leToUtf8(le);
+ #endif
+ }
+-// Optional UTF-16LE conversion helper. Do not use for extended statuses
+-// unless UTF16CAPABLE was negotiated; this client currently uses CP1251.
++// UTF-16LE encoding for the explicitly selected modern MRIM mode.
+ std::string utf8ToMrimUnicode(const std::string& text) {
+ #ifdef _WIN32
+  if (text.empty()) return {};
+@@ -61,7 +61,7 @@
+  for (int i=0;i<n;++i) {result[size_t(i)*2]=char(wide[i]&0xff);result[size_t(i)*2+1]=char(wide[i]>>8);}
+  return result;
+ #else
+- return text;
++ return utf8ToUtf16le(text);
+ #endif
+ }
+ std::string utf8ToMrimText(const std::string& text) {
+@@ -80,9 +80,57 @@
+   throw std::runtime_error("CP1251 conversion failed");
+  return out;
+ #else
++ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
++ auto le=utf8ToUtf16le(text);std::string result;
++ for(size_t i=0;i<le.size();i+=2){uint16_t u=uint8_t(le[i])|(uint16_t(uint8_t(le[i+1]))<<8);if(u<128){result.push_back(char(u));continue;}size_t k=0;while(k<128 && (cp1251[k]!=u || u==0xfffd))++k;if(k==128)throw std::runtime_error("text not representable in CP1251");result.push_back(char(k+128));}
++ return result;
++#endif
++}
++// For servers mixing legacy and modern clients, only override legacy encoding
++// when the byte pattern is strongly indicative of UTF-16LE (ASCII/Cyrillic).
++// A genuine CP1251 string must not be interpreted as UTF-16 just because its length is even.
++static bool looksLikeUtf16(const std::string& raw) {
++ if(raw.empty() || raw.size()%2) return false;
++ size_t strong=0;
++ for(size_t i=0;i<raw.size();i+=2){
++  unsigned lo=uint8_t(raw[i]), hi=uint8_t(raw[i+1]);
++  if(hi==0 && (lo>=0x20 || lo==9 || lo==10 || lo==13)) ++strong;
++  else if(hi==4 && lo>=0x01 && lo<=0xFF) ++strong;
++  else if(hi>=0xd8 && hi<=0xdb && i+3<raw.size() && uint8_t(raw[i+3])>=0xdc && uint8_t(raw[i+3])<=0xdf) return true;
++  else if(hi==0 && lo==0 && i+2==raw.size()) ++strong;
++ }
++ return strong!=0 && strong >= (raw.size()/2+1)/2;
++}
++static std::string decodeUtf16Text(std::string raw) {
++ // Some legacy bridges include a final NUL in a length-prefixed string.
++ while(raw.size()>=2 && raw[raw.size()-1]==0 && raw[raw.size()-2]==0) raw.resize(raw.size()-2);
++ auto text=utf16leToUtf8(raw);
++ for(unsigned char ch:text) if(ch<0x20 && ch!=9 && ch!=10 && ch!=13)
++  throw std::runtime_error("control byte in MRIM Unicode text");
+  return text;
+-#endif
+-}
++}
++static std::string decodeUserText(const std::string& raw, uint16_t minor, bool explicitUnicode=false, bool explicitLegacy=false) {
++ if(raw.empty()) return {};
++ if(explicitLegacy) return mrimTextToUtf8(raw);
++ if(explicitUnicode) return decodeUtf16Text(raw);
++ if(looksLikeUtf16(raw)) {try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* unmarked legacy text */ }}
++ // Modern unflagged fields normally use UTF-16LE. Preserve common
++ // unmarked CP1251/ASCII from legacy bridges, rather than turning pairs of
++ // printable bytes into unrelated Unicode characters. Ambiguous byte pairs
++ // cannot be resolved perfectly without an encoding flag.
++ bool legacyText=true;
++ for(unsigned char ch:raw) {
++  if(ch==9 || ch==10 || ch==13 || (ch>=0x20 && ch<0x7f) || ch>=0xc0 || ch==0xa8 || ch==0xb8) continue;
++  legacyText=false;break;
++ }
++ if(minor>=16 && !legacyText && raw.size()%2==0) {
++  try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* invalid guess */ }
++ }
++ // A single trailing legacy C string terminator is not part of the message.
++ if(!raw.empty() && raw.back()==0) return mrimTextToUtf8(raw.substr(0,raw.size()-1));
++ return mrimTextToUtf8(raw);
++}
++
+ HelloAck parseHelloAck(const Packet& p){if(p.command!=HELLO_ACK)throw std::runtime_error("expected HELLO_ACK");size_t i=0;return {u32(p.body,i)};}
+ StatusUpdate parseStatusUpdate(const Packet& p){
+  if(p.command!=USER_STATUS)throw std::runtime_error("expected USER_STATUS");
+@@ -97,7 +145,7 @@
+    const std::string description=str(p.body,i);
+    std::string email=str(p.body,i);
+    if(email.find('@')==std::string::npos)throw std::runtime_error("invalid extended presence address");
+-   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=mrimTextToUtf8(title); s.xstatusDescription=mrimTextToUtf8(description);
++   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=decodeUserText(title,p.minor); s.xstatusDescription=decodeUserText(description,p.minor);
+    // The capabilities field on known MRIM servers is a uint32, but
+    // some implementations wrap those four bytes in an LPS. Accept both.
+    if(i<p.body.size()) {
+@@ -168,7 +216,10 @@
+  m.rawTextBytes=rawText.size();
+  // MRIM v1.16 flag: some peers send UTF-16LE even if our own login uses CP1251.
+  // The Unicode message flag applies to the message body, not to sender or RTF.
+- m.text=((m.flags&0x00100000u) || (p.minor>=20 && isChatAddress(m.sender) && !(m.flags&0x00200000u)))?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
++ // Authorization payloads are normally ASCII Base64, not UTF-16 text.
++ const bool legacy=(m.flags&0x00200000u)!=0;
++ const bool unicode=(m.flags&0x00100000u)!=0 || (p.minor>=20 && isChatAddress(m.sender));
++ m.text=decodeUserText(rawText,p.minor,unicode && !(m.flags&8u),legacy);
+  std::string rawRtf=str(p.body,i);
+  m.rawRtfBytes=rawRtf.size();
+  if(m.flags&8u){auto reason=decodeAuthReason(m.text,p.minor>=17 && !(m.flags&0x00200000u));if(reason==m.text && !rawRtf.empty()) {auto decoded=decodeAuthReason(rawRtf,p.minor>=17 && !(m.flags&0x00200000u));if(decoded!=rawRtf)reason=decoded;}m.text=reason;}
+@@ -274,7 +325,7 @@
+     if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=decodeUserText(value,p.minor);else if(k==9)contact->xstatusDescription=decodeUserText(value,p.minor);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.cpp
+@@ -32,21 +32,33 @@
+  putString(p.body,uri.empty() ? (status==AWAY ? "STATUS_AWAY" : "STATUS_ONLINE") : uri);
+  putString(p.body,title); putString(p.body,description);
+  put32(p.body,0x02DFu); // capabilities are UL in LOGIN2, unlike CHANGE_STATUS
+- putString(p.body,"client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
++ putString(p.body,minor>=20 ? "client=\"pmlmrim\" version=\"5.5\" build=\"2000\"" : "client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
+  if(minor>=16)putString(p.body,"ru");
+  if(minor>=20){putString(p.body,"");putString(p.body,"");}
+- putString(p.body,"MRA 5.0 (build 2000);");
++ putString(p.body,minor>=20 ? "MRA 5.5 (build 2000);" : "MRA 5.0 (build 2000);");
+  return encode(p);
+ }
+-Bytes makeStatus(uint32_t seq,uint32_t status) { Packet p; p.sequence=seq; p.command=CHANGE_STATUS; put32(p.body,status); return encode(p); }
+-Bytes makePing(uint32_t seq) { Packet p; p.sequence=seq; p.command=PING; return encode(p); }
++Bytes makeStatus(uint32_t seq,uint32_t status,uint16_t minor) {
++ Packet p; p.minor=minor; p.sequence=seq; p.command=CHANGE_STATUS; put32(p.body,status);
++ if(minor>=20){putString(p.body,status==AWAY?"STATUS_AWAY":"STATUS_ONLINE");putString(p.body,"");putString(p.body,"");put32(p.body,4);put32(p.body,0x02dfu);}
++ return encode(p);
++}
++Bytes makePing(uint32_t seq,uint16_t minor) { Packet p; p.minor=minor; p.sequence=seq; p.command=PING; return encode(p); }
+ Bytes makeMicroblogPost(uint32_t seq, const std::wstring& text) {
+- if (text.empty() || text.size() > 160) throw std::length_error("Microblog maximum 160 UTF-16 code units");
+- // MRIM microblog: flags UL(1) + LPS containing raw UTF-16LE.
++ Bytes utf16;
++ for(size_t i=0;i<text.size();++i){
++  uint32_t c=uint32_t(text[i]);
++  if(c>=0xd800 && c<=0xdbff){
++   if(i+1>=text.size() || uint32_t(text[i+1])<0xdc00 || uint32_t(text[i+1])>0xdfff)throw std::runtime_error("invalid microblog surrogate");
++   put16(utf16,uint16_t(c));put16(utf16,uint16_t(text[++i]));
++  } else if(c>=0xdc00 && c<=0xdfff)throw std::runtime_error("invalid microblog surrogate");
++  else if(c<=0xffff)put16(utf16,uint16_t(c));
++  else if(c<=0x10ffff){c-=0x10000;put16(utf16,uint16_t(0xd800+(c>>10)));put16(utf16,uint16_t(0xdc00+(c&1023)));}
++  else throw std::runtime_error("invalid microblog character");
++ }
++ if(utf16.empty() || utf16.size()>320)throw std::length_error("Microblog maximum 160 UTF-16 code units");
+  Packet p; p.minor=20; p.sequence=seq; p.command=CHANGE_USER_BLOG_STATUS;
+- put32(p.body,1);
+- put32(p.body, uint32_t(text.size()*2));
+- for (wchar_t c : text) put16(p.body, uint16_t(c));
++ put32(p.body,1);put32(p.body,uint32_t(utf16.size()));p.body.insert(p.body.end(),utf16.begin(),utf16.end());
+  return encode(p);
+ }
+ 
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
+@@ -19,8 +19,8 @@
+ Bytes makeHello(uint32_t sequence, uint16_t minor=15);
+ Bytes makeLogin(uint32_t sequence, const std::string& email, const std::string& password, uint32_t status=ONLINE,
+  const std::string& uri = {}, const std::string& title = {}, const std::string& description = {}, uint16_t minor=15);
+-Bytes makeStatus(uint32_t sequence, uint32_t status);
+-Bytes makePing(uint32_t sequence);
++Bytes makeStatus(uint32_t sequence, uint32_t status, uint16_t minor=15);
++Bytes makePing(uint32_t sequence, uint16_t minor=15);
+ // MRIM 1.20+ microblog; UTF-16LE, at most 160 UTF-16 code units.
+ Bytes makeMicroblogPost(uint32_t sequence, const std::wstring& text);
+ struct BlogUpdate { std::string sender; uint64_t postId=0; uint32_t timestamp=0; std::wstring text; };
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_xstatus_wire.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_xstatus_wire.h
+@@ -12,7 +12,7 @@
+ inline uint32_t read32(const Bytes& b,size_t& p){if(p>b.size()||b.size()-p<4)throw std::runtime_error("truncated u32");uint32_t v=uint32_t(b[p])|(uint32_t(b[p+1])<<8)|(uint32_t(b[p+2])<<16)|(uint32_t(b[p+3])<<24);p+=4;return v;}
+ inline std::string readstr(const Bytes& b,size_t& p){uint32_t n=read32(b,p);if(n>1048576||p>b.size()||n>b.size()-p)throw std::runtime_error("invalid string");std::string s(b.begin()+p,b.begin()+p+n);p+=n;return s;}
+ // Strings are pre-encoded according to negotiated capabilities. PMLMRIM
+-// currently sends CP1251 title/description (no UTF16CAPABLE negotiation).
++// sends CP1251 in legacy mode and UTF-16LE in opt-in MRIM 1.20 mode.
+ inline Bytes makeChangeBody(const State& s){Bytes b;u32(b,s.status);str(b,s.uri);str(b,s.title);str(b,s.description);Bytes featureBytes;u32(featureBytes,s.features);u32(b,4);b.insert(b.end(),featureBytes.begin(),featureBytes.end());return b;}
+ // Wrap the extended body into a standard 44-byte MRIM packet with caller-selected
+ // protocol version. The caller must only use this with negotiated 1.15+ peers.
+--- a/x64/0.96.7/protocols/PMLMRIM/src/proto.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/proto.cpp
+@@ -251,6 +251,10 @@
+   MessageBoxW(owner, L"Сначала подключитесь к MRIM.", L"PMLMRIM", MB_ICONINFORMATION);
+   return 0;
+  }
++ if (!m_chatEnabled) {
++  MessageBoxW(owner, L"Для микроблога требуется MRIM 1.20. Включите в настройках аккаунта Conferences / microblog (MRIM 1.20), переподключитесь и повторите публикацию.", L"PMLMRIM", MB_ICONINFORMATION);
++  return 0;
++ }
+  std::wstring text;
+  if (!MrimAskStatusMessage(owner, L"Микроблог (до 160 символов):", text)) return 0;
+  if (text.empty() || text.size() > 160) {
+@@ -258,10 +262,13 @@
+   return 0;
+  }
+  try {
+-  if (!SendPacket(pmlmrim::makeMicroblogPost(++m_seq, text)))
++  const auto seq=++m_seq;
++  if (!SendPacket(pmlmrim::makeMicroblogPost(seq, text)))
+    MessageBoxW(owner, L"Не удалось отправить запись.", L"PMLMRIM", MB_ICONWARNING);
+-  else
+-   MessageBoxW(owner, L"Запись отправлена серверу (MRIM 1.20+). Подтверждения по протоколу нет.", L"PMLMRIM", MB_ICONINFORMATION);
++  else {
++   debugLogA("MRIM microblog: CHANGE_USER_BLOG_STATUS sent seq=%u units=%u",seq,(unsigned)text.size());
++   MessageBoxW(owner, L"Запрос публикации отправлен. Проверьте запись на другом клиенте.", L"PMLMRIM", MB_ICONINFORMATION);
++  }
+  } catch (...) {
+   MessageBoxW(owner, L"Ошибка формирования микроблога.", L"PMLMRIM", MB_ICONWARNING);
+  }
+@@ -669,7 +676,7 @@
+    const auto title=getMStringA("XStatusRequestedTitle");
+    const auto message=getMStringA("XStatusRequestedMessage");
+    SetExtendedStatus(requestedUri.c_str(),title.c_str(),message.c_str());
+-  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s)));
++  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s),m_chatEnabled?20:15));
+   ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
+  if(IsStatusConnecting(m_iStatus))return 0;
+  if(getMStringA("Email").IsEmpty()||getMStringA("Password").IsEmpty()){ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_BADUSERID);return 0;}
+@@ -686,9 +693,9 @@
+   st.uri=uri;
+   // Agent and Renaissance peers announce X-status identifiers in lower case.
+   std::transform(st.uri.begin(),st.uri.end(),st.uri.begin(),[](unsigned char c){return (char)std::tolower(c);});
+-  st.title=pmlmrim::utf8ToMrimText(title);
+-  st.description=pmlmrim::utf8ToMrimText(description);
+-  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st);
++  st.title=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title):pmlmrim::utf8ToMrimText(title);
++  st.description=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(description):pmlmrim::utf8ToMrimText(description);
++  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st,1,m_chatEnabled?20:15);
+   debugLogA("MRIM XStatus: sending status=0x%X uri=%s titleBytes=%u features=0x%X packetBytes=%u", st.status, st.uri.c_str(), (unsigned)st.title.size(), st.features, (unsigned)raw.size());
+   if (!SendPacket(raw)) return false;
+   debugLogA("MRIM XStatus: CHANGE_STATUS sent; server acceptance is not acknowledged by this command");
+--- a/x64/0.96.7/protocols/PMLMRIM/src/server.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/server.cpp
+@@ -39,6 +39,7 @@
+  }
+  if(p.command==pmlmrim::USER_BLOG_STATUS) {
+   const auto entry=pmlmrim::parseBlogUpdate(p);
++  debugLogA("MRIM microblog: USER_BLOG_STATUS received seq=%u units=%u",p.sequence,(unsigned)entry.text.size());
+   { mir_cslock lock(m_csBlog);
+     m_microblogEntries.push_back({entry.sender,entry.text,entry.postId,entry.timestamp});
+     if (m_microblogEntries.size()>25) m_microblogEntries.erase(m_microblogEntries.begin());
+@@ -54,8 +55,8 @@
+  SendPacket(pmlmrim::makeLogin(++m_seq,email.c_str(),password.c_str(),
+   extended ? 4u : ToMrimStatus(m_iDesiredStatus),
+   extended ? uri.c_str() : "",
+-  extended ? pmlmrim::utf8ToMrimText(title.c_str()) : std::string(),
+-  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string(),m_chatEnabled?20:15));return;}
++  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title.c_str()):pmlmrim::utf8ToMrimText(title.c_str())) : std::string(),
++  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(message.c_str()):pmlmrim::utf8ToMrimText(message.c_str())) : std::string(),m_chatEnabled?20:15));return;}
+  if(p.command==pmlmrim::LOGIN_ACK){m_online=true;int old=m_iStatus;m_iStatus=m_iDesiredStatus;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return;}
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+@@ -99,10 +100,16 @@
+    } else {
+     db_unset(c,m_szModuleName,"XStatusUri");
+     db_unset(c,m_szModuleName,"XStatusName");
+-    db_unset(c,m_szModuleName,"StatusMsg");
+-     db_unset(c,m_szModuleName,"XStatusMsg");
+-    db_unset(c,"CList","StatusMsg");
+-   }
++    db_unset(c,m_szModuleName,"XStatusMsg");
++    // Plain presence text is independent of the X-status icon.
++    if (entry.status!=pmlmrim::OFFLINE && (!entry.xstatusDescription.empty() || !entry.xstatusTitle.empty())) {
++     const auto& ordinaryText=entry.xstatusDescription.empty()?entry.xstatusTitle:entry.xstatusDescription;
++     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
++     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
++     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++   }
++   ApplyXStatusIcon(c);
+    ApplyXStatusIcon(c);
+    if(!entry.nickname.empty())setWString(c,"Nick",ptrW(mir_utf8decodeW(entry.nickname.c_str())));
+    // These values are locally available from CONTACT_LIST2. The server does
+@@ -233,10 +240,16 @@
+    } else {
+     db_unset(c,m_szModuleName,"XStatusUri");
+     db_unset(c,m_szModuleName,"XStatusName");
+-    db_unset(c,m_szModuleName,"StatusMsg");
+-     db_unset(c,m_szModuleName,"XStatusMsg");
+-    db_unset(c,"CList","StatusMsg");
+-   }
++    db_unset(c,m_szModuleName,"XStatusMsg");
++    // Plain presence text is independent of the X-status icon.
++    if (s.status!=pmlmrim::OFFLINE && (!s.xstatusDescription.empty() || !s.xstatusTitle.empty())) {
++     const auto& ordinaryText=s.xstatusDescription.empty()?s.xstatusTitle:s.xstatusDescription;
++     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
++     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
++     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++   }
++   ApplyXStatusIcon(c);
+    ApplyXStatusIcon(c);
+   }
+   debugLogA("MRIM presence applied: status=0x%X, xstatus=%s",s.status,s.xstatusUri.c_str());
+@@ -381,7 +394,7 @@
+  while(!m_stop){
+  NETLIBSELECT sel={};sel.dwTimeout=1000;sel.hReadConns[0]=conn;
+  int ready=Netlib_Select(&sel);if(ready<0){debugLogA("MRIM Netlib_Select error, closing connection");break;}
+- if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq)))break;lastPing=time(nullptr);}
++ if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq,m_chatEnabled?20:15)))break;lastPing=time(nullptr);}
+  // Complete orphaned searches even when this server never sends ANKETA_INFO.
+  {
+   std::vector<HANDLE> expired;
+--- a/x64/0.96.7/protocols/PMLMRIM/src/version.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/version.h
+@@ -2,7 +2,7 @@
+ #define __MAJOR_VERSION 0
+ #define __MINOR_VERSION 1
+ #define __RELEASE_NUM 0
+-#define __BUILD_NUM 0
++#define __BUILD_NUM 1
+ #include <stdver.h>
+ #define __PLUGIN_NAME "PMLMRIM"
+ #define __FILENAME "PMLMRIM.dll"
+--- /dev/null
++++ b/x64/0.96.7/protocols/PMLMRIM/tests/blog_text_test.cpp
+@@ -0,0 +1,36 @@
++#include "mrim_session.h"
++#include "mrim_xstatus_wire.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static std::string raw(const Bytes& b){return std::string(b.begin(),b.end());}
++static Packet msg(uint16_t minor,uint32_t flags,const std::string& text){Packet p;p.minor=minor;p.command=MESSAGE_ACK;put32(p.body,10);put32(p.body,flags);putString(p.body,"person@mail.ru");putString(p.body,text);putString(p.body,"");return p;}
++static Packet presence(uint16_t minor,const std::string& title,const std::string& desc){Packet p;p.minor=minor;p.command=USER_STATUS;put32(p.body,ONLINE);putString(p.body,"STATUS_ONLINE");putString(p.body,title);putString(p.body,desc);putString(p.body,"person@mail.ru");put32(p.body,0x2df);putString(p.body,"client=agent");return p;}
++int main(){
++ const std::string text=u8"Привет, мир! Ёж", cp=utf8ToMrimText(text), le=utf8ToMrimUnicode(text);
++ assert(cp!=text&&le!=text&&mrimTextToUtf8(cp)==text);
++ assert(parseIncomingMessage(msg(15,0,cp)).text==text);
++ assert(parseIncomingMessage(msg(15,0,le)).text==text); // server bridge omits Unicode bit
++ assert(parseIncomingMessage(msg(20,0,le)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00200000,cp)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00100000,le)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00300000,cp)).text==text);
++ assert(parseIncomingMessage(msg(20,0,"test")).text=="test");
++ assert(parseIncomingMessage(msg(20,0,"\xcf\xf0\xe8\xe2\xe5\xf2")).text==u8"Привет");
++ assert(parseIncomingMessage(msg(20,0,utf8ToMrimUnicode(u8"😀"))).text==u8"😀");
++ assert(parseIncomingMessage(msg(20,0x00100000,le+std::string(2,'\0'))).text==text);
++ assert(parseIncomingMessage(msg(15,0," ")).text==" ");
++ assert(parseIncomingMessage(msg(15,8,"AgAAAAEAAABhAgAAAGhp")).text=="hi");
++ bool bad=false;try{parseIncomingMessage(msg(20,0x00100000,std::string("\x00\xd8",2)));}catch(...){bad=true;}assert(bad);
++ for(auto version:{15,20}) for(auto wire:{cp,le}){auto s=parseStatusUpdate(presence(version,wire,wire));assert(s.email=="person@mail.ru"&&s.status==ONLINE&&s.xstatusTitle==text&&s.xstatusDescription==text&&s.userAgent=="client=agent");}
++ Packet r;r.minor=20;r.command=CONTACT_LIST2;put32(r.body,0);put32(r.body,0);putString(r.body,"us");putString(r.body,"uussuussssus");put32(r.body,0);put32(r.body,0);putString(r.body,"person@mail.ru");putString(r.body,"Name");put32(r.body,0);put32(r.body,ONLINE);putString(r.body,"");putString(r.body,"STATUS_ONLINE");putString(r.body,le);putString(r.body,cp);put32(r.body,0x2df);putString(r.body,"agent");auto list=parseRoster(r);assert(list.size()==1&&list[0].xstatusTitle==text&&list[0].xstatusDescription==text);
++ Packet p;auto post=makeMicroblogPost(9,L"Привет");assert(decodeOne(post,p)&&post.empty()&&p.minor==20&&p.command==CHANGE_USER_BLOG_STATUS&&p.sequence==9);Bytes expected;put32(expected,1);putString(expected,utf8ToMrimUnicode(u8"Привет"));assert(p.body==expected);
++ post=makeMicroblogPost(10,L"😀");assert(decodeOne(post,p)&&p.body.size()==12&&p.body[4]==4&&p.body[8]==0x3d&&p.body[9]==0xd8&&p.body[10]==0&&p.body[11]==0xde);
++ post=makeMicroblogPost(11,std::wstring(160,L'a'));assert(decodeOne(post,p)&&p.body.size()==328);
++ bad=false;try{makeMicroblogPost(12,std::wstring(161,L'a'));}catch(...){bad=true;}assert(bad);
++ bad=false;try{makeMicroblogPost(13,std::wstring(1,wchar_t(0xd800)));}catch(...){bad=true;}assert(bad);
++ Packet n;n.command=USER_BLOG_STATUS;n.minor=20;put32(n.body,1);putString(n.body,"person@mail.ru");put32(n.body,5);put32(n.body,1);put32(n.body,123);putString(n.body,utf8ToMrimUnicode(u8"Привет"));putString(n.body,"");auto blog=parseBlogUpdate(n);assert(blog.sender=="person@mail.ru"&&blog.postId==0x100000005ull&&blog.timestamp==123&&blog.text==L"Привет");
++ auto old=makeHello(1);assert(decodeOne(old,p)&&p.minor==15);auto modern=makeHello(1,20);assert(decodeOne(modern,p)&&p.minor==20);old=makePing(2);assert(decodeOne(old,p)&&p.minor==15);modern=makePing(2,20);assert(decodeOne(modern,p)&&p.minor==20);old=makeStatus(3,AWAY);assert(decodeOne(old,p)&&p.body.size()==4&&p.minor==15);modern=makeStatus(3,AWAY,20);assert(decodeOne(modern,p)&&p.minor==20&&p.body.size()>4);
++ pmlmrim_xstatus::State st;st.status=4;st.uri="status_16";st.title=le;st.description=le;modern=pmlmrim_xstatus::makeChangePacket(4,st,1,20);assert(decodeOne(modern,p)&&p.minor==20);
++ std::cout<<"MRIM message, presence, microblog and session version tests passed\n";
++}
+--- a/x64/0.96.8/protocols/PMLMRIM/res/resource.rc
++++ b/x64/0.96.8/protocols/PMLMRIM/res/resource.rc
+@@ -21,7 +21,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+- CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
++ CONTROL "Conferences / microblog (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDD_OPTIONS DIALOGEX 0,0,190,158
+ STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD
+@@ -42,7 +42,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+- CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
++ CONTROL "Conferences / microblog (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDI_PMLMRIM ICON "pmlmrim.ico"
+ 
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -33,8 +33,7 @@
+  return out;
+ }
+ }
+-// MRIM 1.13 uses CP1251 for UNICODE_STRING unless UTF16CAPABLE was negotiated.
+-// This client does not negotiate UTF16CAPABLE, so UTF-16LE would corrupt Cyrillic.
++// Legacy MRIM strings use CP1251. User text is decoded separately below.
+ std::string mrimTextToUtf8(const std::string& raw) {
+ #ifdef _WIN32
+  if(raw.empty()) return {};
+@@ -45,11 +44,12 @@
+  std::string out(len,'\0'); WideCharToMultiByte(CP_UTF8,0,wide.data(),n,&out[0],len,nullptr,nullptr);
+  return out;
+ #else
+- return raw; // Windows Miranda build uses Win32 conversion above.
++ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
++ std::string le; for(unsigned char c:raw){uint16_t u=c<128?c:cp1251[c-128];le.push_back(char(u));le.push_back(char(u>>8));}
++ return utf16leToUtf8(le);
+ #endif
+ }
+-// Optional UTF-16LE conversion helper. Do not use for extended statuses
+-// unless UTF16CAPABLE was negotiated; this client currently uses CP1251.
++// UTF-16LE encoding for the explicitly selected modern MRIM mode.
+ std::string utf8ToMrimUnicode(const std::string& text) {
+ #ifdef _WIN32
+  if (text.empty()) return {};
+@@ -61,7 +61,7 @@
+  for (int i=0;i<n;++i) {result[size_t(i)*2]=char(wide[i]&0xff);result[size_t(i)*2+1]=char(wide[i]>>8);}
+  return result;
+ #else
+- return text;
++ return utf8ToUtf16le(text);
+ #endif
+ }
+ std::string utf8ToMrimText(const std::string& text) {
+@@ -80,9 +80,57 @@
+   throw std::runtime_error("CP1251 conversion failed");
+  return out;
+ #else
++ static const uint16_t cp1251[] = {0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, 0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0xFFFD, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, 0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, 0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, 0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, 0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, 0x0410, 0x0411, 0x0412, 0x0413, 0x0414, 0x0415, 0x0416, 0x0417, 0x0418, 0x0419, 0x041A, 0x041B, 0x041C, 0x041D, 0x041E, 0x041F, 0x0420, 0x0421, 0x0422, 0x0423, 0x0424, 0x0425, 0x0426, 0x0427, 0x0428, 0x0429, 0x042A, 0x042B, 0x042C, 0x042D, 0x042E, 0x042F, 0x0430, 0x0431, 0x0432, 0x0433, 0x0434, 0x0435, 0x0436, 0x0437, 0x0438, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x043F, 0x0440, 0x0441, 0x0442, 0x0443, 0x0444, 0x0445, 0x0446, 0x0447, 0x0448, 0x0449, 0x044A, 0x044B, 0x044C, 0x044D, 0x044E, 0x044F};
++ auto le=utf8ToUtf16le(text);std::string result;
++ for(size_t i=0;i<le.size();i+=2){uint16_t u=uint8_t(le[i])|(uint16_t(uint8_t(le[i+1]))<<8);if(u<128){result.push_back(char(u));continue;}size_t k=0;while(k<128 && (cp1251[k]!=u || u==0xfffd))++k;if(k==128)throw std::runtime_error("text not representable in CP1251");result.push_back(char(k+128));}
++ return result;
++#endif
++}
++// For servers mixing legacy and modern clients, only override legacy encoding
++// when the byte pattern is strongly indicative of UTF-16LE (ASCII/Cyrillic).
++// A genuine CP1251 string must not be interpreted as UTF-16 just because its length is even.
++static bool looksLikeUtf16(const std::string& raw) {
++ if(raw.empty() || raw.size()%2) return false;
++ size_t strong=0;
++ for(size_t i=0;i<raw.size();i+=2){
++  unsigned lo=uint8_t(raw[i]), hi=uint8_t(raw[i+1]);
++  if(hi==0 && (lo>=0x20 || lo==9 || lo==10 || lo==13)) ++strong;
++  else if(hi==4 && lo>=0x01 && lo<=0xFF) ++strong;
++  else if(hi>=0xd8 && hi<=0xdb && i+3<raw.size() && uint8_t(raw[i+3])>=0xdc && uint8_t(raw[i+3])<=0xdf) return true;
++  else if(hi==0 && lo==0 && i+2==raw.size()) ++strong;
++ }
++ return strong!=0 && strong >= (raw.size()/2+1)/2;
++}
++static std::string decodeUtf16Text(std::string raw) {
++ // Some legacy bridges include a final NUL in a length-prefixed string.
++ while(raw.size()>=2 && raw[raw.size()-1]==0 && raw[raw.size()-2]==0) raw.resize(raw.size()-2);
++ auto text=utf16leToUtf8(raw);
++ for(unsigned char ch:text) if(ch<0x20 && ch!=9 && ch!=10 && ch!=13)
++  throw std::runtime_error("control byte in MRIM Unicode text");
+  return text;
+-#endif
+-}
++}
++static std::string decodeUserText(const std::string& raw, uint16_t minor, bool explicitUnicode=false, bool explicitLegacy=false) {
++ if(raw.empty()) return {};
++ if(explicitLegacy) return mrimTextToUtf8(raw);
++ if(explicitUnicode) return decodeUtf16Text(raw);
++ if(looksLikeUtf16(raw)) {try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* unmarked legacy text */ }}
++ // Modern unflagged fields normally use UTF-16LE. Preserve common
++ // unmarked CP1251/ASCII from legacy bridges, rather than turning pairs of
++ // printable bytes into unrelated Unicode characters. Ambiguous byte pairs
++ // cannot be resolved perfectly without an encoding flag.
++ bool legacyText=true;
++ for(unsigned char ch:raw) {
++  if(ch==9 || ch==10 || ch==13 || (ch>=0x20 && ch<0x7f) || ch>=0xc0 || ch==0xa8 || ch==0xb8) continue;
++  legacyText=false;break;
++ }
++ if(minor>=16 && !legacyText && raw.size()%2==0) {
++  try {return decodeUtf16Text(raw);} catch(const std::exception&) { /* invalid guess */ }
++ }
++ // A single trailing legacy C string terminator is not part of the message.
++ if(!raw.empty() && raw.back()==0) return mrimTextToUtf8(raw.substr(0,raw.size()-1));
++ return mrimTextToUtf8(raw);
++}
++
+ HelloAck parseHelloAck(const Packet& p){if(p.command!=HELLO_ACK)throw std::runtime_error("expected HELLO_ACK");size_t i=0;return {u32(p.body,i)};}
+ StatusUpdate parseStatusUpdate(const Packet& p){
+  if(p.command!=USER_STATUS)throw std::runtime_error("expected USER_STATUS");
+@@ -97,7 +145,7 @@
+    const std::string description=str(p.body,i);
+    std::string email=str(p.body,i);
+    if(email.find('@')==std::string::npos)throw std::runtime_error("invalid extended presence address");
+-   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=mrimTextToUtf8(title); s.xstatusDescription=mrimTextToUtf8(description);
++   s.email=std::move(email); s.xstatusUri=uri; s.xstatusTitle=decodeUserText(title,p.minor); s.xstatusDescription=decodeUserText(description,p.minor);
+    // The capabilities field on known MRIM servers is a uint32, but
+    // some implementations wrap those four bytes in an LPS. Accept both.
+    if(i<p.body.size()) {
+@@ -168,7 +216,10 @@
+  m.rawTextBytes=rawText.size();
+  // MRIM v1.16 flag: some peers send UTF-16LE even if our own login uses CP1251.
+  // The Unicode message flag applies to the message body, not to sender or RTF.
+- m.text=((m.flags&0x00100000u) || (p.minor>=20 && isChatAddress(m.sender) && !(m.flags&0x00200000u)))?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
++ // Authorization payloads are normally ASCII Base64, not UTF-16 text.
++ const bool legacy=(m.flags&0x00200000u)!=0;
++ const bool unicode=(m.flags&0x00100000u)!=0 || (p.minor>=20 && isChatAddress(m.sender));
++ m.text=decodeUserText(rawText,p.minor,unicode && !(m.flags&8u),legacy);
+  std::string rawRtf=str(p.body,i);
+  m.rawRtfBytes=rawRtf.size();
+  if(m.flags&8u){auto reason=decodeAuthReason(m.text,p.minor>=17 && !(m.flags&0x00200000u));if(reason==m.text && !rawRtf.empty()) {auto decoded=decodeAuthReason(rawRtf,p.minor>=17 && !(m.flags&0x00200000u));if(decoded!=rawRtf)reason=decoded;}m.text=reason;}
+@@ -274,7 +325,7 @@
+     if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==6)contact->phones=value;else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=decodeUserText(value,p.minor);else if(k==9)contact->xstatusDescription=decodeUserText(value,p.minor);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.cpp
+@@ -32,12 +32,63 @@
+  putString(p.body,uri.empty() ? (status==AWAY ? "STATUS_AWAY" : "STATUS_ONLINE") : uri);
+  putString(p.body,title); putString(p.body,description);
+  put32(p.body,0x02DFu); // capabilities are UL in LOGIN2, unlike CHANGE_STATUS
+- putString(p.body,"client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
++ putString(p.body,minor>=20 ? "client=\"pmlmrim\" version=\"5.5\" build=\"2000\"" : "client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
+  if(minor>=16)putString(p.body,"ru");
+  if(minor>=20){putString(p.body,"");putString(p.body,"");}
+- putString(p.body,"MRA 5.0 (build 2000);");
++ putString(p.body,minor>=20 ? "MRA 5.5 (build 2000);" : "MRA 5.0 (build 2000);");
+  return encode(p);
+ }
+-Bytes makeStatus(uint32_t seq,uint32_t status) { Packet p; p.sequence=seq; p.command=CHANGE_STATUS; put32(p.body,status); return encode(p); }
+-Bytes makePing(uint32_t seq) { Packet p; p.sequence=seq; p.command=PING; return encode(p); }
++Bytes makeStatus(uint32_t seq,uint32_t status,uint16_t minor) {
++ Packet p; p.minor=minor; p.sequence=seq; p.command=CHANGE_STATUS; put32(p.body,status);
++ if(minor>=20){putString(p.body,status==AWAY?"STATUS_AWAY":"STATUS_ONLINE");putString(p.body,"");putString(p.body,"");put32(p.body,4);put32(p.body,0x02dfu);}
++ return encode(p);
+ }
++Bytes makePing(uint32_t seq,uint16_t minor) { Packet p; p.minor=minor; p.sequence=seq; p.command=PING; return encode(p); }
++Bytes makeMicroblogPost(uint32_t seq, const std::wstring& text) {
++ Bytes utf16;
++ for(size_t i=0;i<text.size();++i){
++  uint32_t c=uint32_t(text[i]);
++  if(c>=0xd800 && c<=0xdbff){
++   if(i+1>=text.size() || uint32_t(text[i+1])<0xdc00 || uint32_t(text[i+1])>0xdfff)throw std::runtime_error("invalid microblog surrogate");
++   put16(utf16,uint16_t(c));put16(utf16,uint16_t(text[++i]));
++  } else if(c>=0xdc00 && c<=0xdfff)throw std::runtime_error("invalid microblog surrogate");
++  else if(c<=0xffff)put16(utf16,uint16_t(c));
++  else if(c<=0x10ffff){c-=0x10000;put16(utf16,uint16_t(0xd800+(c>>10)));put16(utf16,uint16_t(0xdc00+(c&1023)));}
++  else throw std::runtime_error("invalid microblog character");
++ }
++ if(utf16.empty() || utf16.size()>320)throw std::length_error("Microblog maximum 160 UTF-16 code units");
++ Packet p; p.minor=20; p.sequence=seq; p.command=CHANGE_USER_BLOG_STATUS;
++ put32(p.body,1);put32(p.body,uint32_t(utf16.size()));p.body.insert(p.body.end(),utf16.begin(),utf16.end());
++ return encode(p);
++}
++
++BlogUpdate parseBlogUpdate(const Packet& packet) {
++ if(packet.command != USER_BLOG_STATUS) throw std::runtime_error("not a microblog notification");
++ const Bytes& body=packet.body; size_t pos=0;
++ auto get32 = [&]() -> uint32_t {
++  if (pos > body.size() || body.size()-pos < 4) throw std::runtime_error("truncated microblog");
++  const uint32_t v=rd32(body.data()+pos);pos+=4;return v;
++ };
++ auto getBytes = [&]() -> std::string {
++  const uint32_t len=get32();
++  if(len>8192 || pos>body.size() || len>body.size()-pos)
++   throw std::runtime_error("invalid microblog string length");
++  const std::string r(reinterpret_cast<const char*>(body.data()+pos),len);
++  pos+=len;return r;
++ };
++ (void)get32(); // flags
++ BlogUpdate update;
++ update.sender=getBytes();
++ update.postId=uint64_t(get32());
++ update.postId |= uint64_t(get32())<<32;
++ update.timestamp=get32();
++ const std::string raw=getBytes();
++ if(raw.size()%2 || raw.size()>2048) throw std::runtime_error("invalid UTF-16LE blog text");
++ for(size_t i=0;i<raw.size();i+=2) {
++  const uint16_t chr=uint8_t(raw[i]) | (uint16_t(uint8_t(raw[i+1]))<<8);
++  update.text.push_back(wchar_t(chr));
++ }
++ return update;
++}
++
++}
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
+@@ -8,7 +8,7 @@
+ using Bytes = std::vector<uint8_t>;
+ constexpr uint32_t MAGIC = 0xDEADBEEF;
+ constexpr size_t HEADER_SIZE = 44;
+-enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, MODIFY_CONTACT=0x101B, MODIFY_CONTACT_ACK=0x101C, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022 };
++enum Command : uint32_t { HELLO=0x1001, HELLO_ACK=0x1002, LOGIN=0x1003, LOGIN2=0x1038, LOGIN_ACK=0x1004, LOGIN_REJ=0x1005, PING=0x1006, MESSAGE=0x1008, MESSAGE_ACK=0x1009, MESSAGE_RECV=0x1011, CONTACT_LIST=0x100A, CONTACT_LIST_ACK=0x100B, CONTACT_LIST2=0x1037, ADD_CONTACT=0x1019, ADD_CONTACT_ACK=0x101A, MODIFY_CONTACT=0x101B, MODIFY_CONTACT_ACK=0x101C, AUTHORIZE=0x1020, AUTHORIZE_ACK=0x1021, FILE_TRANSFER=0x1026, FILE_TRANSFER_ACK=0x1027, ANKETA_INFO=0x1028, WP_REQUEST=0x1029, USER_STATUS=0x100F, MESSAGE_STATUS=0x1012, CHANGE_STATUS=0x1022, CHANGE_USER_BLOG_STATUS=0x1064, USER_BLOG_STATUS=0x1063 };
+ enum Status : uint32_t { OFFLINE=0, ONLINE=1, AWAY=2, INVISIBLE=0x80000001u };
+ struct Packet { uint16_t major=1, minor=15; uint32_t sequence=0, command=0; Bytes body; };
+ void put16(Bytes&, uint16_t);
+@@ -19,6 +19,10 @@
+ Bytes makeHello(uint32_t sequence, uint16_t minor=15);
+ Bytes makeLogin(uint32_t sequence, const std::string& email, const std::string& password, uint32_t status=ONLINE,
+  const std::string& uri = {}, const std::string& title = {}, const std::string& description = {}, uint16_t minor=15);
+-Bytes makeStatus(uint32_t sequence, uint32_t status);
+-Bytes makePing(uint32_t sequence);
++Bytes makeStatus(uint32_t sequence, uint32_t status, uint16_t minor=15);
++Bytes makePing(uint32_t sequence, uint16_t minor=15);
++// MRIM 1.20+ microblog; UTF-16LE, at most 160 UTF-16 code units.
++Bytes makeMicroblogPost(uint32_t sequence, const std::wstring& text);
++struct BlogUpdate { std::string sender; uint64_t postId=0; uint32_t timestamp=0; std::wstring text; };
++BlogUpdate parseBlogUpdate(const Packet& packet);
+ }
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_xstatus_wire.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_xstatus_wire.h
+@@ -12,7 +12,7 @@
+ inline uint32_t read32(const Bytes& b,size_t& p){if(p>b.size()||b.size()-p<4)throw std::runtime_error("truncated u32");uint32_t v=uint32_t(b[p])|(uint32_t(b[p+1])<<8)|(uint32_t(b[p+2])<<16)|(uint32_t(b[p+3])<<24);p+=4;return v;}
+ inline std::string readstr(const Bytes& b,size_t& p){uint32_t n=read32(b,p);if(n>1048576||p>b.size()||n>b.size()-p)throw std::runtime_error("invalid string");std::string s(b.begin()+p,b.begin()+p+n);p+=n;return s;}
+ // Strings are pre-encoded according to negotiated capabilities. PMLMRIM
+-// currently sends CP1251 title/description (no UTF16CAPABLE negotiation).
++// sends CP1251 in legacy mode and UTF-16LE in opt-in MRIM 1.20 mode.
+ inline Bytes makeChangeBody(const State& s){Bytes b;u32(b,s.status);str(b,s.uri);str(b,s.title);str(b,s.description);Bytes featureBytes;u32(featureBytes,s.features);u32(b,4);b.insert(b.end(),featureBytes.begin(),featureBytes.end());return b;}
+ // Wrap the extended body into a standard 44-byte MRIM packet with caller-selected
+ // protocol version. The caller must only use this with negotiated 1.15+ peers.
+--- a/x64/0.96.8/protocols/PMLMRIM/src/proto.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/proto.cpp
+@@ -80,6 +80,8 @@
+  HookProtoEvent(ME_OPT_INITIALISE,&CMrimProto::OnOptionsInit);
+  g_mrimXAccounts.push_back(this);
+  CreateProtoService("/ChooseXStatus", &CMrimProto::OnChooseXStatus);
++ CreateProtoService("/PublishMicroblog", &CMrimProto::OnPublishMicroblog);
++ CreateProtoService("/ShowMicroblogs", &CMrimProto::OnShowMicroblogs);
+  CreateProtoService(PS_GETAVATARCAPS, &CMrimProto::OnAvatarCaps);
+  CreateProtoService(PS_GETAVATARINFO, &CMrimProto::OnGetAvatarInfo);
+  HookProtoEvent(ME_CLIST_PREBUILDSTATUSMENU, &CMrimProto::OnPreBuildStatusMenu);
+@@ -242,6 +244,53 @@
+  return true;
+ }
+ 
++INT_PTR __cdecl CMrimProto::OnPublishMicroblog(WPARAM, LPARAM)
++{
++ HWND owner = GetForegroundWindow();
++ if (!m_online) {
++  MessageBoxW(owner, L"Сначала подключитесь к MRIM.", L"PMLMRIM", MB_ICONINFORMATION);
++  return 0;
++ }
++ if (!m_chatEnabled) {
++  MessageBoxW(owner, L"Для микроблога требуется MRIM 1.20. Включите в настройках аккаунта Conferences / microblog (MRIM 1.20), переподключитесь и повторите публикацию.", L"PMLMRIM", MB_ICONINFORMATION);
++  return 0;
++ }
++ std::wstring text;
++ if (!MrimAskStatusMessage(owner, L"Микроблог (до 160 символов):", text)) return 0;
++ if (text.empty() || text.size() > 160) {
++  MessageBoxW(owner, L"Длина сообщения: от 1 до 160 символов UTF-16.", L"PMLMRIM", MB_ICONWARNING);
++  return 0;
++ }
++ try {
++  const auto seq=++m_seq;
++  if (!SendPacket(pmlmrim::makeMicroblogPost(seq, text)))
++   MessageBoxW(owner, L"Не удалось отправить запись.", L"PMLMRIM", MB_ICONWARNING);
++  else {
++   debugLogA("MRIM microblog: CHANGE_USER_BLOG_STATUS sent seq=%u units=%u",seq,(unsigned)text.size());
++   MessageBoxW(owner, L"Запрос публикации отправлен. Проверьте запись на другом клиенте.", L"PMLMRIM", MB_ICONINFORMATION);
++  }
++ } catch (...) {
++  MessageBoxW(owner, L"Ошибка формирования микроблога.", L"PMLMRIM", MB_ICONWARNING);
++ }
++ return 0;
++}
++
++INT_PTR __cdecl CMrimProto::OnShowMicroblogs(WPARAM, LPARAM)
++{
++ std::vector<MicroblogEntry> entries;
++ { mir_cslock lock(m_csBlog); entries=m_microblogEntries; }
++ std::wstring feed;
++ if (entries.empty()) feed=L"Пока нет полученных записей микроблога.";
++ else for (auto it=entries.rbegin(); it!=entries.rend(); ++it) {
++  const auto sender=ptrW(mir_utf8decodeW(it->sender.c_str()));
++  feed+=sender ? sender.get() : L"(неизвестный контакт)";
++  feed+=L": ";feed+=it->text;feed+=L"\r\n\r\n";
++  if (feed.size()>15000) break;
++ }
++ MessageBoxW(GetForegroundWindow(),feed.c_str(),L"PMLMRIM — микроблог",MB_ICONINFORMATION);
++ return 0;
++}
++
+ void CMrimProto::EnsureXStatusMenu()
+ {
+  if (m_hXStatusMenu) return;
+@@ -260,6 +309,20 @@
+  item.name.w = const_cast<wchar_t*>(m_xStatusMenuLabel.c_str()); // Miranda 0.96.7 CMenuItem expects mutable pointer
+  item.position = 200100;
+  m_hXStatusMenu = Menu_AddProtoMenuItem(&item, m_szModuleName);
++ CMenuItem blog(&g_plugin);
++ blog.root = root;
++ blog.pszService = "/PublishMicroblog";
++ blog.flags |= CMIF_UNICODE;
++ blog.name.w = const_cast<wchar_t*>(L"Микроблог: опубликовать...");
++ blog.position = 200101;
++ m_hMicroblogMenu = Menu_AddProtoMenuItem(&blog, m_szModuleName);
++ CMenuItem feed(&g_plugin);
++ feed.root=root;
++ feed.pszService="/ShowMicroblogs";
++ feed.flags |= CMIF_UNICODE;
++ feed.name.w=const_cast<wchar_t*>(L"Микроблог: последние записи...");
++ feed.position=200102;
++ Menu_AddProtoMenuItem(&feed, m_szModuleName);
+ }
+ int __cdecl CMrimProto::OnPreBuildStatusMenu(WPARAM, LPARAM)
+ {
+@@ -609,7 +672,7 @@
+    const auto title=getMStringA("XStatusRequestedTitle");
+    const auto message=getMStringA("XStatusRequestedMessage");
+    SetExtendedStatus(requestedUri.c_str(),title.c_str(),message.c_str());
+-  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s)));
++  } else SendPacket(pmlmrim::makeStatus(++m_seq,ToMrimStatus(s),m_chatEnabled?20:15));
+   ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return 0;}
+  if(IsStatusConnecting(m_iStatus))return 0;
+  if(getMStringA("Email").IsEmpty()||getMStringA("Password").IsEmpty()){ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_BADUSERID);return 0;}
+@@ -626,9 +689,9 @@
+   st.uri=uri;
+   // Agent and Renaissance peers announce X-status identifiers in lower case.
+   std::transform(st.uri.begin(),st.uri.end(),st.uri.begin(),[](unsigned char c){return (char)std::tolower(c);});
+-  st.title=pmlmrim::utf8ToMrimText(title);
+-  st.description=pmlmrim::utf8ToMrimText(description);
+-  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st);
++  st.title=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title):pmlmrim::utf8ToMrimText(title);
++  st.description=m_chatEnabled?pmlmrim::utf8ToMrimUnicode(description):pmlmrim::utf8ToMrimText(description);
++  const auto raw=pmlmrim_xstatus::makeChangePacket(++m_seq,st,1,m_chatEnabled?20:15);
+   debugLogA("MRIM XStatus: sending status=0x%X uri=%s titleBytes=%u features=0x%X packetBytes=%u", st.status, st.uri.c_str(), (unsigned)st.title.size(), st.features, (unsigned)raw.size());
+   if (!SendPacket(raw)) return false;
+   debugLogA("MRIM XStatus: CHANGE_STATUS sent; server acceptance is not acknowledged by this command");
+--- a/x64/0.96.8/protocols/PMLMRIM/src/proto.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/proto.h
+@@ -60,6 +60,12 @@
+  INT_PTR __cdecl OnJoinChat(WPARAM,LPARAM);
+  std::map<uint32_t,std::string> m_chatCreates, m_chatJoins;
+  HGENMENU m_hXStatusMenu = nullptr;
++ HGENMENU m_hMicroblogMenu = nullptr;
++ INT_PTR __cdecl OnPublishMicroblog(WPARAM, LPARAM);
++ INT_PTR __cdecl OnShowMicroblogs(WPARAM, LPARAM);
++ struct MicroblogEntry { std::string sender; std::wstring text; uint64_t id; uint32_t when; };
++ mir_cs m_csBlog;
++ std::vector<MicroblogEntry> m_microblogEntries;
+  std::wstring m_xStatusMenuLabel;
+  void EnsureXStatusMenu();
+  void ApplyXStatusIcon(MCONTACT);
+--- a/x64/0.96.8/protocols/PMLMRIM/src/server.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/server.cpp
+@@ -36,6 +36,17 @@
+   HandleFileOfferAck(pmlmrim::parseFileOfferAck(p));
+   return;
+  }
++ if(p.command==pmlmrim::USER_BLOG_STATUS) {
++  const auto entry=pmlmrim::parseBlogUpdate(p);
++  debugLogA("MRIM microblog: USER_BLOG_STATUS received seq=%u units=%u",p.sequence,(unsigned)entry.text.size());
++  { mir_cslock lock(m_csBlog);
++    m_microblogEntries.push_back({entry.sender,entry.text,entry.postId,entry.timestamp});
++    if (m_microblogEntries.size()>25) m_microblogEntries.erase(m_microblogEntries.begin());
++  }
++  auto c=FindContact(entry.sender.c_str());
++  if(c) setWString(c,"LastMicroblog",entry.text.c_str());
++  return;
++ }
+  if(p.command==pmlmrim::HELLO_ACK){auto ack=pmlmrim::parseHelloAck(p);m_pingInterval = 5u; if (ack.pingSeconds > 0) { unsigned interval = ack.pingSeconds / 2u; if (interval < 3u) interval = 3u; if (interval > 10u) interval = 10u; m_pingInterval = interval; }debugLogA("MRIM server ping interval=%u, sending every %u seconds",ack.pingSeconds,m_pingInterval);auto email=getMStringA("Email");ResetRosterTracking(DeleteQueueKey());auto password=getMStringA("Password");const auto uri=getMStringA("XStatusRequestedUri");
+  const auto title=getMStringA("XStatusRequestedTitle");
+  const auto message=getMStringA("XStatusRequestedMessage");
+@@ -43,8 +54,8 @@
+  SendPacket(pmlmrim::makeLogin(++m_seq,email.c_str(),password.c_str(),
+   extended ? 4u : ToMrimStatus(m_iDesiredStatus),
+   extended ? uri.c_str() : "",
+-  extended ? pmlmrim::utf8ToMrimText(title.c_str()) : std::string(),
+-  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string(),m_chatEnabled?20:15));return;}
++  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(title.c_str()):pmlmrim::utf8ToMrimText(title.c_str())) : std::string(),
++  extended ? (m_chatEnabled?pmlmrim::utf8ToMrimUnicode(message.c_str()):pmlmrim::utf8ToMrimText(message.c_str())) : std::string(),m_chatEnabled?20:15));return;}
+  if(p.command==pmlmrim::LOGIN_ACK){m_online=true;int old=m_iStatus;m_iStatus=m_iDesiredStatus;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return;}
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+@@ -88,10 +99,16 @@
+    } else {
+     db_unset(c,m_szModuleName,"XStatusUri");
+     db_unset(c,m_szModuleName,"XStatusName");
+-    db_unset(c,m_szModuleName,"StatusMsg");
+-     db_unset(c,m_szModuleName,"XStatusMsg");
+-    db_unset(c,"CList","StatusMsg");
+-   }
++    db_unset(c,m_szModuleName,"XStatusMsg");
++    // Plain presence text is independent of the X-status icon.
++    if (entry.status!=pmlmrim::OFFLINE && (!entry.xstatusDescription.empty() || !entry.xstatusTitle.empty())) {
++     const auto& ordinaryText=entry.xstatusDescription.empty()?entry.xstatusTitle:entry.xstatusDescription;
++     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
++     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
++     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++   }
++   ApplyXStatusIcon(c);
+    ApplyXStatusIcon(c);
+    if(!entry.nickname.empty())setWString(c,"Nick",ptrW(mir_utf8decodeW(entry.nickname.c_str())));
+    // These values are locally available from CONTACT_LIST2. The server does
+@@ -222,10 +239,16 @@
+    } else {
+     db_unset(c,m_szModuleName,"XStatusUri");
+     db_unset(c,m_szModuleName,"XStatusName");
+-    db_unset(c,m_szModuleName,"StatusMsg");
+-     db_unset(c,m_szModuleName,"XStatusMsg");
+-    db_unset(c,"CList","StatusMsg");
+-   }
++    db_unset(c,m_szModuleName,"XStatusMsg");
++    // Plain presence text is independent of the X-status icon.
++    if (s.status!=pmlmrim::OFFLINE && (!s.xstatusDescription.empty() || !s.xstatusTitle.empty())) {
++     const auto& ordinaryText=s.xstatusDescription.empty()?s.xstatusTitle:s.xstatusDescription;
++     auto detail=ptrW(mir_utf8decodeW(ordinaryText.c_str()));
++     if(detail && *detail) {setWString(c,"StatusMsg",detail);db_set_ws(c,"CList","StatusMsg",detail);}
++     else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++    } else {db_unset(c,m_szModuleName,"StatusMsg");db_unset(c,"CList","StatusMsg");}
++   }
++   ApplyXStatusIcon(c);
+    ApplyXStatusIcon(c);
+   }
+   debugLogA("MRIM presence applied: status=0x%X, xstatus=%s",s.status,s.xstatusUri.c_str());
+@@ -332,7 +355,7 @@
+  while(!m_stop){
+  NETLIBSELECT sel={};sel.dwTimeout=1000;sel.hReadConns[0]=conn;
+  int ready=Netlib_Select(&sel);if(ready<0){debugLogA("MRIM Netlib_Select error, closing connection");break;}
+- if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq)))break;lastPing=time(nullptr);}
++ if(m_online&&time(nullptr)-lastPing>=m_pingInterval){if(!SendPacket(pmlmrim::makePing(++m_seq,m_chatEnabled?20:15)))break;lastPing=time(nullptr);}
+  // Complete orphaned searches even when this server never sends ANKETA_INFO.
+  {
+   std::vector<HANDLE> expired;
+--- a/x64/0.96.8/protocols/PMLMRIM/src/version.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/version.h
+@@ -2,7 +2,7 @@
+ #define __MAJOR_VERSION 0
+ #define __MINOR_VERSION 1
+ #define __RELEASE_NUM 0
+-#define __BUILD_NUM 0
++#define __BUILD_NUM 1
+ #include <stdver.h>
+ #define __PLUGIN_NAME "PMLMRIM"
+ #define __FILENAME "PMLMRIM.dll"
+--- /dev/null
++++ b/x64/0.96.8/protocols/PMLMRIM/tests/blog_text_test.cpp
+@@ -0,0 +1,36 @@
++#include "mrim_session.h"
++#include "mrim_xstatus_wire.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static std::string raw(const Bytes& b){return std::string(b.begin(),b.end());}
++static Packet msg(uint16_t minor,uint32_t flags,const std::string& text){Packet p;p.minor=minor;p.command=MESSAGE_ACK;put32(p.body,10);put32(p.body,flags);putString(p.body,"person@mail.ru");putString(p.body,text);putString(p.body,"");return p;}
++static Packet presence(uint16_t minor,const std::string& title,const std::string& desc){Packet p;p.minor=minor;p.command=USER_STATUS;put32(p.body,ONLINE);putString(p.body,"STATUS_ONLINE");putString(p.body,title);putString(p.body,desc);putString(p.body,"person@mail.ru");put32(p.body,0x2df);putString(p.body,"client=agent");return p;}
++int main(){
++ const std::string text=u8"Привет, мир! Ёж", cp=utf8ToMrimText(text), le=utf8ToMrimUnicode(text);
++ assert(cp!=text&&le!=text&&mrimTextToUtf8(cp)==text);
++ assert(parseIncomingMessage(msg(15,0,cp)).text==text);
++ assert(parseIncomingMessage(msg(15,0,le)).text==text); // server bridge omits Unicode bit
++ assert(parseIncomingMessage(msg(20,0,le)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00200000,cp)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00100000,le)).text==text);
++ assert(parseIncomingMessage(msg(20,0x00300000,cp)).text==text);
++ assert(parseIncomingMessage(msg(20,0,"test")).text=="test");
++ assert(parseIncomingMessage(msg(20,0,"\xcf\xf0\xe8\xe2\xe5\xf2")).text==u8"Привет");
++ assert(parseIncomingMessage(msg(20,0,utf8ToMrimUnicode(u8"😀"))).text==u8"😀");
++ assert(parseIncomingMessage(msg(20,0x00100000,le+std::string(2,'\0'))).text==text);
++ assert(parseIncomingMessage(msg(15,0," ")).text==" ");
++ assert(parseIncomingMessage(msg(15,8,"AgAAAAEAAABhAgAAAGhp")).text=="hi");
++ bool bad=false;try{parseIncomingMessage(msg(20,0x00100000,std::string("\x00\xd8",2)));}catch(...){bad=true;}assert(bad);
++ for(auto version:{15,20}) for(auto wire:{cp,le}){auto s=parseStatusUpdate(presence(version,wire,wire));assert(s.email=="person@mail.ru"&&s.status==ONLINE&&s.xstatusTitle==text&&s.xstatusDescription==text&&s.userAgent=="client=agent");}
++ Packet r;r.minor=20;r.command=CONTACT_LIST2;put32(r.body,0);put32(r.body,0);putString(r.body,"us");putString(r.body,"uussuussssus");put32(r.body,0);put32(r.body,0);putString(r.body,"person@mail.ru");putString(r.body,"Name");put32(r.body,0);put32(r.body,ONLINE);putString(r.body,"");putString(r.body,"STATUS_ONLINE");putString(r.body,le);putString(r.body,cp);put32(r.body,0x2df);putString(r.body,"agent");auto list=parseRoster(r);assert(list.size()==1&&list[0].xstatusTitle==text&&list[0].xstatusDescription==text);
++ Packet p;auto post=makeMicroblogPost(9,L"Привет");assert(decodeOne(post,p)&&post.empty()&&p.minor==20&&p.command==CHANGE_USER_BLOG_STATUS&&p.sequence==9);Bytes expected;put32(expected,1);putString(expected,utf8ToMrimUnicode(u8"Привет"));assert(p.body==expected);
++ post=makeMicroblogPost(10,L"😀");assert(decodeOne(post,p)&&p.body.size()==12&&p.body[4]==4&&p.body[8]==0x3d&&p.body[9]==0xd8&&p.body[10]==0&&p.body[11]==0xde);
++ post=makeMicroblogPost(11,std::wstring(160,L'a'));assert(decodeOne(post,p)&&p.body.size()==328);
++ bad=false;try{makeMicroblogPost(12,std::wstring(161,L'a'));}catch(...){bad=true;}assert(bad);
++ bad=false;try{makeMicroblogPost(13,std::wstring(1,wchar_t(0xd800)));}catch(...){bad=true;}assert(bad);
++ Packet n;n.command=USER_BLOG_STATUS;n.minor=20;put32(n.body,1);putString(n.body,"person@mail.ru");put32(n.body,5);put32(n.body,1);put32(n.body,123);putString(n.body,utf8ToMrimUnicode(u8"Привет"));putString(n.body,"");auto blog=parseBlogUpdate(n);assert(blog.sender=="person@mail.ru"&&blog.postId==0x100000005ull&&blog.timestamp==123&&blog.text==L"Привет");
++ auto old=makeHello(1);assert(decodeOne(old,p)&&p.minor==15);auto modern=makeHello(1,20);assert(decodeOne(modern,p)&&p.minor==20);old=makePing(2);assert(decodeOne(old,p)&&p.minor==15);modern=makePing(2,20);assert(decodeOne(modern,p)&&p.minor==20);old=makeStatus(3,AWAY);assert(decodeOne(old,p)&&p.body.size()==4&&p.minor==15);modern=makeStatus(3,AWAY,20);assert(decodeOne(modern,p)&&p.minor==20&&p.body.size()>4);
++ pmlmrim_xstatus::State st;st.status=4;st.uri="status_16";st.title=le;st.description=le;modern=pmlmrim_xstatus::makeChangePacket(4,st,1,20);assert(decodeOne(modern,p)&&p.minor==20);
++ std::cout<<"MRIM message, presence, microblog and session version tests passed\n";
++}

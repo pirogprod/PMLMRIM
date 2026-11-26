@@ -1,0 +1,1912 @@
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/res/resource.rc
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/res/resource.rc
+@@ -21,6 +21,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
++ CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDD_OPTIONS DIALOGEX 0,0,190,158
+ STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD
+@@ -41,6 +42,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
++ CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDI_PMLMRIM ICON "pmlmrim.ico"
+ 
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -122,14 +122,57 @@
+  if(s.email.find('@')==std::string::npos)throw std::runtime_error("invalid presence address");
+  return s;
+ }
++bool isChatAddress(const std::string& address) {
++ const std::string suffix="@chat.agent";
++ if(address.size()<=suffix.size()) return false;
++ for(size_t j=0;j<suffix.size();++j){unsigned char c=address[address.size()-suffix.size()+j]; if(c>='A'&&c<='Z')c+=32; if(c!=suffix[j])return false;}
++ return address.find('@')==address.size()-suffix.size();
++}
++MultiChat parseMultiChat(const std::string& raw) {
++ Bytes b(raw.begin(),raw.end()); size_t i=0; MultiChat c; c.type=u32(b,i);
++ const auto name=str(b,i); c.name=utf16leToUtf8(name);
++ auto members=[&](){const auto list=str(b,i);Bytes buf(list.begin(),list.end());size_t j=0;const auto n=u32(buf,j);if(n>10000||n>(buf.size()-j)/4)throw std::runtime_error("invalid multichat member count");for(uint32_t k=0;k<n;++k)c.members.push_back(str(buf,j));if(j!=buf.size())throw std::runtime_error("trailing multichat member data");};
++ switch(c.type){
++ case MC_MESSAGE: case MC_ATTACHED: case MC_DETACHED: case MC_INVITE: c.actor=str(b,i);break;
++ case MC_MEMBERS: members(); if(i<b.size())c.owner=str(b,i);break;
++ case MC_ADD_MEMBERS: c.actor=str(b,i);members();break;
++ case MC_DESTROYED: break;
++ default: break; // Future control types never become private messages.
++ }
++ return c;
++}
++Bytes makeChatMembersRequest(uint32_t seq,const std::string& room){
++ if(!isChatAddress(room))throw std::runtime_error("invalid chat address");
++ Packet p;p.minor=20;p.sequence=seq;p.command=MESSAGE;put32(p.body,MULTICHAT_FLAG);putString(p.body,room);putString(p.body,"");putString(p.body,"");
++ Bytes data;put32(data,MC_GET_MEMBERS);putString(p.body,std::string(data.begin(),data.end()));return encode(p);
++}
++Bytes makeChatAttach(uint32_t seq,const std::string& room,const std::string& title,const std::vector<std::string>& members){
++ if(!room.empty()&&!isChatAddress(room))throw std::runtime_error("invalid chat address");
++ if(members.size()>10000)throw std::runtime_error("too many members");
++ Packet p;p.minor=20;p.sequence=seq;p.command=ADD_CONTACT;
++ put32(p.body,0x280u);put32(p.body,0);putString(p.body,room);putString(p.body,utf8ToUtf16le(title));putString(p.body,"");putString(p.body,"");put32(p.body,room.empty()?0:2);
++ Bytes list;put32(list,(uint32_t)members.size());for(const auto& m:members)putString(list,m);Bytes data;putString(data,std::string(list.begin(),list.end()));putString(p.body,std::string(data.begin(),data.end()));return encode(p);
++}
++std::string parseChatAddAck(const Packet& p){if(p.command!=ADD_CONTACT_ACK)throw std::runtime_error("expected add ack");size_t i=0;auto status=u32(p.body,i);u32(p.body,i);if(status||i==p.body.size())return {};auto room=str(p.body,i);return isChatAddress(room)?room:std::string();}
++std::string decodeAuthReason(const std::string& text,bool unicode){
++ try {
++  static const std::string alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  Bytes b; uint32_t bits=0;int count=0;bool padding=false;
++  for(char c:text){if(c==' '||c=='\r'||c=='\n'||c=='\t')continue;if(c=='='){padding=true;continue;}auto at=alphabet.find(c);if(padding||at==std::string::npos)return text;bits=(bits<<6)|uint32_t(at);count+=6;if(count>=8){count-=8;b.push_back(uint8_t(bits>>count));}}
++  size_t i=0;if(u32(b,i)!=2)return text;str(b,i);const auto reason=str(b,i);if(i!=b.size())return text;
++  return unicode?utf16leToUtf8(reason):mrimTextToUtf8(reason);
++ }catch(const std::exception&){return text;}
++}
+ IncomingMessage parseIncomingMessage(const Packet& p){if(p.command!=MESSAGE_ACK)throw std::runtime_error("expected MESSAGE_ACK");size_t i=0;IncomingMessage m;m.id=u32(p.body,i);m.flags=u32(p.body,i);m.sender=str(p.body,i);
+  std::string rawText=str(p.body,i);
+  m.rawTextBytes=rawText.size();
+  // MRIM v1.16 flag: some peers send UTF-16LE even if our own login uses CP1251.
+  // The Unicode message flag applies to the message body, not to sender or RTF.
+- m.text=(m.flags&0x00100000u)?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
++ m.text=((m.flags&0x00100000u) || (p.minor>=20 && isChatAddress(m.sender) && !(m.flags&0x00200000u)))?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
+  std::string rawRtf=str(p.body,i);
+  m.rawRtfBytes=rawRtf.size();
++ if(m.flags&8u){auto reason=decodeAuthReason(m.text,p.minor>=17 && !(m.flags&0x00200000u));if(reason==m.text && !rawRtf.empty()) {auto decoded=decodeAuthReason(rawRtf,p.minor>=17 && !(m.flags&0x00200000u));if(decoded!=rawRtf)reason=decoded;}m.text=reason;}
++ if((m.flags&MULTICHAT_FLAG) || (p.minor>=20 && isChatAddress(m.sender) && i<p.body.size())){m.chat=parseMultiChat(str(p.body,i));m.hasChat=true;}
+  return m;}
+ std::string parseLoginRejection(const Packet& p){if(p.command!=LOGIN_REJ)throw std::runtime_error("expected LOGIN_REJ");size_t i=0;return str(p.body,i);}
+ Bytes makeTextMessage(uint32_t seq,const std::string& recipient,const std::string& text, bool preferUtf16){
+@@ -155,7 +198,7 @@
+ }
+ 
+ namespace pmlmrim {
+-Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; put32(p.body,messageId); putString(p.body,sender); return encode(p); }
++Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender, bool standard) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; if(standard){p.minor=20;putString(p.body,sender);put32(p.body,messageId);}else{put32(p.body,messageId);putString(p.body,sender);}return encode(p); }
+ }
+ 
+ namespace pmlmrim {
+@@ -227,10 +270,10 @@
+   for(size_t k=0;k<mask.size();++k){
+    if(mask[k]=='u'){
+     const uint32_t value=u32(p.body,i);
+-    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==5)contact->status=value;}
++    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_session.h
+@@ -3,14 +3,23 @@
+ #include <string>
+ #include <map>
+ namespace pmlmrim {
+-struct RosterContact { std::string email, nickname, groupName; uint32_t status=0, flags=0, group=0; std::string xstatusUri, xstatusTitle, xstatusDescription; };
++struct RosterContact { std::string email, nickname, groupName; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
+ std::vector<RosterContact> parseRoster(const Packet&);
+ Bytes makeAddContact(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationGrant(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationRequest(uint32_t seq, const std::string& email, const std::string& reason);
+ struct HelloAck { uint32_t pingSeconds=0; };
+ struct StatusUpdate { uint32_t status=0; std::string email, xstatusUri, xstatusTitle, xstatusDescription, userAgent; };
+-struct IncomingMessage { uint32_t id=0, flags=0; std::string sender, text; size_t rawTextBytes=0, rawRtfBytes=0; };
++constexpr uint32_t MULTICHAT_FLAG=0x00400000u;
++enum MultiChatType : uint32_t { MC_MESSAGE=0, MC_GET_MEMBERS=1, MC_MEMBERS=2, MC_ADD_MEMBERS=3, MC_ATTACHED=4, MC_DETACHED=5, MC_DESTROYED=6, MC_INVITE=7 };
++bool isChatAddress(const std::string&);
++struct MultiChat { uint32_t type=0; std::string name, actor, owner; std::vector<std::string> members; };
++MultiChat parseMultiChat(const std::string&);
++std::string decodeAuthReason(const std::string&,bool unicode);
++Bytes makeChatMembersRequest(uint32_t, const std::string&);
++Bytes makeChatAttach(uint32_t, const std::string&, const std::string&, const std::vector<std::string>& = {});
++std::string parseChatAddAck(const Packet&);
++struct IncomingMessage { uint32_t id=0, flags=0; std::string sender, text; MultiChat chat; bool hasChat=false; size_t rawTextBytes=0, rawRtfBytes=0; };
+ HelloAck parseHelloAck(const Packet&);
+ StatusUpdate parseStatusUpdate(const Packet&);
+ IncomingMessage parseIncomingMessage(const Packet&);
+@@ -18,7 +27,7 @@
+ std::string mrimTextToUtf8(const std::string&);
+ std::string utf8ToMrimText(const std::string&);
+ std::string utf8ToMrimUnicode(const std::string&);
+-Bytes makeMessageReceived(uint32_t sequence, uint32_t messageId, const std::string& sender);
++Bytes makeMessageReceived(uint32_t sequence, uint32_t messageId, const std::string& sender, bool standard=false);
+ Bytes makeTextMessage(uint32_t sequence, const std::string& recipient, const std::string& utf8Text, bool preferUtf16 = true);
+ }
+ 
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.cpp
+@@ -25,14 +25,16 @@
+ }
+ Bytes makeHello(uint32_t seq, uint16_t minor) { Packet p; p.minor=minor; p.sequence=seq; p.command=HELLO; return encode(p); }
+ Bytes makeLogin(uint32_t seq, const std::string& email, const std::string& password, uint32_t status,
+- const std::string& uri, const std::string& title, const std::string& description) {
++ const std::string& uri, const std::string& title, const std::string& description, uint16_t minor) {
+  // MRIM 1.15 (MRA 5.0) requires LOGIN2 with X-status and capabilities.
+- Packet p; p.sequence=seq; p.command=LOGIN2;
++ Packet p; p.minor=minor; p.sequence=seq; p.command=LOGIN2;
+  putString(p.body,email); putString(p.body,password); put32(p.body,status);
+  putString(p.body,uri.empty() ? (status==AWAY ? "STATUS_AWAY" : "STATUS_ONLINE") : uri);
+  putString(p.body,title); putString(p.body,description);
+  put32(p.body,0x02DFu); // capabilities are UL in LOGIN2, unlike CHANGE_STATUS
+  putString(p.body,"client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
++ if(minor>=16)putString(p.body,"ru");
++ if(minor>=20){putString(p.body,"");putString(p.body,"");}
+  putString(p.body,"MRA 5.0 (build 2000);");
+  return encode(p);
+ }
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
+@@ -18,7 +18,7 @@
+ bool decodeOne(Bytes& incoming, Packet& out); // false = incomplete; retains buffer
+ Bytes makeHello(uint32_t sequence, uint16_t minor=15);
+ Bytes makeLogin(uint32_t sequence, const std::string& email, const std::string& password, uint32_t status=ONLINE,
+- const std::string& uri = {}, const std::string& title = {}, const std::string& description = {});
++ const std::string& uri = {}, const std::string& title = {}, const std::string& description = {}, uint16_t minor=15);
+ Bytes makeStatus(uint32_t sequence, uint32_t status);
+ Bytes makePing(uint32_t sequence);
+ // MRIM 1.20+ microblog; UTF-16LE, at most 160 UTF-16 code units.
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/options.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/options.cpp
+@@ -7,6 +7,7 @@
+ class CMrimAccountDlg : public CProtoDlgBase<CMrimProto> {
+  CCtrlEdit email, password, server, port, avatarServer, avatarPort;
+  CCtrlCombo messageEncoding;
++ CCtrlCheck enableConferences;
+  CMrimProto* m_account;
+ 
+ protected:
+@@ -15,6 +16,7 @@
+   messageEncoding.AddString(L"UTF-16LE (recommended)", 1);
+   messageEncoding.AddString(L"Windows-1251 (legacy)", 0);
+   // Ensure that a new account defaults to Unicode, but keep saved selection.
++  CheckDlgButton(GetHwnd(),IDC_ENABLE_CONFERENCES,m_account->getByte("EnableConferences",0)?BST_CHECKED:BST_UNCHECKED);
+   messageEncoding.SelectData(m_account->getByte("MessageEncoding", 1) == 0 ? 0 : 1);
+   return true;
+  }
+@@ -23,6 +25,7 @@
+   if (!CProtoDlgBase<CMrimProto>::OnApply()) return false;
+   const LPARAM mode = messageEncoding.GetCurData();
+   if (mode != 0 && mode != 1) return false;
++  m_account->setByte("EnableConferences",IsDlgButtonChecked(GetHwnd(),IDC_ENABLE_CONFERENCES)==BST_CHECKED?1:0);
+   m_account->setByte("MessageEncoding", static_cast<BYTE>(mode));
+   return true;
+  }
+@@ -32,7 +35,7 @@
+   email(this, IDC_EMAIL), password(this, IDC_PASSWORD),
+   server(this, IDC_SERVER), port(this, IDC_PORT),
+   avatarServer(this, IDC_AVATAR_SERVER), avatarPort(this, IDC_AVATAR_PORT),
+-  messageEncoding(this, IDC_MESSAGE_ENCODING), m_account(p) {
++  messageEncoding(this, IDC_MESSAGE_ENCODING), enableConferences(this, IDC_ENABLE_CONFERENCES), m_account(p) {
+   CreateLink(email, "Email", L"");
+   CreateLink(password, "Password", L"");
+   CreateLink(server, p->m_server);
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.cpp
+@@ -189,6 +189,16 @@
+ #endif
+ }
+ void CMrimProto::OnModulesLoaded(){
++ GCREGISTER reg={};reg.pszModule=m_szModuleName;reg.ptszDispName=m_tszUserName;reg.iMaxText=4096;Chat_Register(&reg);
++ HookProtoEvent(ME_GC_EVENT,&CMrimProto::OnChatEvent);
++ CreateProtoService("/RetryAuth",&CMrimProto::OnRetryAuth);
++ CreateProtoService("/CreateChat",&CMrimProto::OnCreateChat);
++ CreateProtoService("/JoinChat",&CMrimProto::OnJoinChat);
++ HookProtoEvent(ME_CLIST_PREBUILDCONTACTMENU,&CMrimProto::OnPreBuildContactMenu);
++ if(!m_hRetryAuthMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Request authorization again");CMStringA service(FORMAT,"%s/RetryAuth",m_szModuleName);mi.pszService=service.GetBuffer();m_hRetryAuthMenu=Menu_AddContactMenuItem(&mi);}
++ if(!m_hCreateChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Create MRIM conference");CMStringA service(FORMAT,"%s/CreateChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hCreateChatMenu=Menu_AddContactMenuItem(&mi);}
++ if(!m_hJoinChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Join / refresh MRIM conference");CMStringA service(FORMAT,"%s/JoinChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hJoinChatMenu=Menu_AddContactMenuItem(&mi);}
++
+  setAllContactStatuses(ID_STATUS_OFFLINE);
+  HookProtoEvent(ME_USERINFO_INITIALISE,&CMrimProto::OnUserInfoInit);
+  EnsureXStatusMenu();
+@@ -202,6 +212,7 @@
+  // Repair contacts imported by older builds as temporary/hidden. Only touch
+  // contacts belonging to this protocol, not the user's other accounts.
+  for(auto& c:AccContacts()){
++  if(getByte(c,"ChatRoom",0))continue;
+   {
+    if(getMStringA(c,"Email").IsEmpty()){
+     CMStringA oldEmail=getMStringA(c,"e-mail");
+@@ -605,6 +616,7 @@
+  // An offline transition does not necessarily trigger USER_STATUS per buddy.
+  // Clear this protocol's extra icons explicitly on disconnect.
+  for (auto &c : AccContacts()) {
++  if(getByte(c,"ChatRoom",0))continue;
+   setByte(c, "XStatusActive", 0);
+   ApplyXStatusIcon(c);
+  }
+@@ -634,7 +646,7 @@
+ #endif
+ }
+ 
+-MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email))return c;return 0;}
++MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!getByte(c,"ChatRoom",0) && (!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email)))return c;return 0;}
+ MCONTACT CMrimProto::EnsureContact(const char* email)
+ {
+  MrimContactDiag("Ensure ENTER");
+@@ -888,3 +900,91 @@
+  GetInfo(*contact,0);
+ }
+ 
++
++// Chat contacts are owned by Miranda's chat subsystem, not by the buddy importer.
++static void MrimChatEvent(SESSION_INFO* si,int type,const std::string& actor,const std::string& text,const std::string& own,bool log=true)
++{
++ if(!si)return;
++ auto uid=ptrW(mir_utf8decodeW(actor.c_str()));
++ auto message=ptrW(mir_utf8decodeW(text.c_str()));
++ GCEVENT e={};e.si=si;e.iType=type;e.pszUID.w=uid.get();e.pszNick.w=uid.get();e.pszText.w=message.get();
++ e.pszStatus.w=TranslateT("Members");e.bIsMe=!actor.empty()&&!mir_strcmpi(actor.c_str(),own.c_str());
++ e.dwFlags=log?GCEF_ADDTOLOG:GCEF_SILENT;e.time=(uint32_t)time(nullptr);Chat_Event(&e);
++}
++SESSION_INFO* CMrimProto::EnsureChat(const std::string& room,const std::string& title,bool request)
++{
++ if(!m_chatEnabled||!pmlmrim::isChatAddress(room))return nullptr;
++ auto id=ptrW(mir_utf8decodeW(room.c_str()));
++ auto name=ptrW(mir_utf8decodeW((title.empty()?room:title).c_str()));
++ auto si=Chat_Find(id.get(),m_szModuleName);
++ bool refresh=!si || si->wStatus==ID_STATUS_OFFLINE;
++ if(!si){si=Chat_NewSession(GCW_CHATROOM,m_szModuleName,id.get(),name.get());if(!si)return nullptr;Chat_AddGroup(si,TranslateT("Members"));Chat_Control(si,SESSION_INITDONE);}
++ else if(!title.empty())Chat_ChangeSessionName(si,name.get());
++ Chat_Control(si,SESSION_ONLINE);
++ if(refresh && request)SendPacket(pmlmrim::makeChatMembersRequest(++m_seq,room));
++ return si;
++}
++void CMrimProto::HandleChat(const pmlmrim::IncomingMessage& m)
++{
++ const auto& c=m.chat;auto si=EnsureChat(m.sender,c.name, !m.hasChat || (c.type!=pmlmrim::MC_MEMBERS && c.type!=pmlmrim::MC_INVITE && c.type!=pmlmrim::MC_DESTROYED && c.type!=pmlmrim::MC_DETACHED));if(!si)return;
++ const std::string own=getMStringA("Email").c_str();
++ auto member=[&](const std::string& who,bool add,bool log){if(who.empty())return;auto uid=ptrW(mir_utf8decodeW(who.c_str()));bool exists=false;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())if(!mir_wstrcmpi(u->pszUID,uid.get())){exists=true;break;}}if(add!=exists)MrimChatEvent(si,add?GC_EVENT_JOIN:GC_EVENT_PART,who,"",own,log);};
++ if(!m.hasChat){if(!m.text.empty())MrimChatEvent(si,GC_EVENT_MESSAGE,m.sender,m.text,own);return;}
++ switch(c.type){
++ case pmlmrim::MC_MESSAGE:
++  if(!c.actor.empty()&&!m.text.empty()&&mir_strcmpi(c.actor.c_str(),own.c_str())){member(c.actor,true,false);MrimChatEvent(si,GC_EVENT_MESSAGE,c.actor,m.text,own);}break;
++ case pmlmrim::MC_MEMBERS:{
++  std::vector<std::string> old;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())old.push_back(T2Utf(u->pszUID).get());}
++  for(const auto& who:old){bool found=false;for(const auto& now:c.members)if(!mir_strcmpi(who.c_str(),now.c_str())){found=true;break;}if(!found)member(who,false,false);}
++  for(const auto& who:c.members)member(who,true,false);break;}
++ case pmlmrim::MC_ADD_MEMBERS:for(const auto& who:c.members)member(who,true,true);break;
++ case pmlmrim::MC_ATTACHED:member(c.actor,true,true);break;
++ case pmlmrim::MC_DETACHED:member(c.actor,false,true);if(!mir_strcmpi(c.actor.c_str(),own.c_str()))Chat_Control(si,SESSION_OFFLINE);break;
++ case pmlmrim::MC_DESTROYED:Chat_Control(si,SESSION_OFFLINE);break;
++ case pmlmrim::MC_INVITE:member(c.actor,true,false);Chat_Control(si,SESSION_OFFLINE);Chat_SetStatusbarText(si,TranslateT("Invitation received. Use Join / refresh MRIM conference in the contact menu."));Chat_Control(si,WINDOW_VISIBLE);break;
++ default:break;
++ }
++}
++int __cdecl CMrimProto::OnChatEvent(WPARAM,LPARAM lp)
++{
++ auto e=(GCHOOK*)lp;if(!e||!e->si||mir_strcmp(e->si->pszModule,m_szModuleName)||!m_chatEnabled||!m_online)return 0;
++ const std::string room=T2Utf(e->si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 0;
++ if(e->iType==GC_USER_MESSAGE && e->si->wStatus!=ID_STATUS_OFFLINE && e->ptszText && *e->ptszText){
++  try{const std::string text=T2Utf(e->ptszText).get();auto packet=pmlmrim::makeTextMessage(++m_seq,room,text,getByte("MessageEncoding",1)!=0);packet[4]=20;
++   if(SendPacket(packet)){const std::string own=getMStringA("Email").c_str();MrimChatEvent(e->si,GC_EVENT_MESSAGE,own,text,own);}
++   else Chat_SetStatusbarText(e->si,TranslateT("Network send failed"));
++  }catch(...){Chat_SetStatusbarText(e->si,TranslateT("Message encoding failed"));}
++ }
++ return 0;
++}
++int __cdecl CMrimProto::OnPreBuildContactMenu(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;bool buddy=c&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&!getByte(c,"ChatRoom",0)&&!pmlmrim::isChatAddress(getMStringA(c,"Email").c_str());
++ if(m_hRetryAuthMenu)Menu_ShowItem(m_hRetryAuthMenu,buddy&&m_online&&getByte(c,"Auth",0));
++ if(m_hCreateChatMenu)Menu_ShowItem(m_hCreateChatMenu,buddy&&m_online&&m_chatEnabled);
++ if(m_hJoinChatMenu)Menu_ShowItem(m_hJoinChatMenu,c&&m_online&&m_chatEnabled&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&getByte(c,"ChatRoom",0));
++ return 0;
++}
++INT_PTR __cdecl CMrimProto::OnRetryAuth(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0)||!getByte(c,"Auth",0))return 1;
++ return AuthRequest(c,TranslateT("Please authorize me"));
++}
++INT_PTR __cdecl CMrimProto::OnCreateChat(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0))return 1;
++ const std::string peer=getMStringA(c,"Email").c_str();if(peer.empty()||pmlmrim::isChatAddress(peer))return 1;
++ const std::string title=std::string("Conference: ")+peer;const uint32_t seq=++m_seq;
++ try{auto packet=pmlmrim::makeChatAttach(seq,"",title,{peer});{mir_cslock l(m_csPending);m_chatCreates[seq]=title;}if(SendPacket(packet))return 0;}catch(...){}
++ {mir_cslock l(m_csPending);m_chatCreates.erase(seq);}return 1;
++}
++
++INT_PTR __cdecl CMrimProto::OnJoinChat(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||!getByte(c,"ChatRoom",0))return 1;
++ auto si=Chat_Find(c,m_szModuleName);if(!si)return 1;const std::string room=T2Utf(si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 1;
++ const uint32_t seq=++m_seq;
++ try{if(si->wStatus!=ID_STATUS_OFFLINE)return SendPacket(pmlmrim::makeChatMembersRequest(seq,room))?0:1;
++  auto packet=pmlmrim::makeChatAttach(seq,room,T2Utf(si->ptszName).get());{mir_cslock l(m_csPending);m_chatJoins[seq]=room;}if(SendPacket(packet))return 0;
++ }catch(...){} {mir_cslock l(m_csPending);m_chatJoins.erase(seq);}return 1;
++}
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/proto.h
+@@ -49,6 +49,16 @@
+  struct PendingSearch { HANDLE handle; std::wstring email; DWORD started; };
+  std::map<uint32_t, PendingSearch> m_pendingSearches;
+ 
++ bool m_chatEnabled=false; // fixed at connection start
++ HGENMENU m_hRetryAuthMenu=nullptr, m_hCreateChatMenu=nullptr, m_hJoinChatMenu=nullptr;
++ SESSION_INFO* EnsureChat(const std::string&,const std::string& = {},bool request=true);
++ void HandleChat(const pmlmrim::IncomingMessage&);
++ int __cdecl OnChatEvent(WPARAM,LPARAM);
++ int __cdecl OnPreBuildContactMenu(WPARAM,LPARAM);
++ INT_PTR __cdecl OnRetryAuth(WPARAM,LPARAM);
++ INT_PTR __cdecl OnCreateChat(WPARAM,LPARAM);
++ INT_PTR __cdecl OnJoinChat(WPARAM,LPARAM);
++ std::map<uint32_t,std::string> m_chatCreates, m_chatJoins;
+  HGENMENU m_hXStatusMenu = nullptr;
+  HGENMENU m_hMicroblogMenu = nullptr;
+  INT_PTR __cdecl OnPublishMicroblog(WPARAM, LPARAM);
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/resource.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/resource.h
+@@ -13,3 +13,5 @@
+ #define IDC_AVATAR_PORT 117
+ 
+ #define IDC_MESSAGE_ENCODING 118
++
++#define IDC_ENABLE_CONFERENCES 119
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/server.cpp
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/server.cpp
+@@ -75,12 +75,13 @@
+   extended ? 4u : ToMrimStatus(m_iDesiredStatus),
+   extended ? uri.c_str() : "",
+   extended ? pmlmrim::utf8ToMrimText(title.c_str()) : std::string(),
+-  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string()));return;}
++  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string(),m_chatEnabled?20:15));return;}
+  if(p.command==pmlmrim::LOGIN_ACK){MrimX86Trace("LOGIN_ACK (not roster confirmation)");m_online=true;int old=m_iStatus;m_iStatus=m_iDesiredStatus;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return;}
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+   MrimX86Trace("ROSTER parse BEFORE",p.command);auto contacts=pmlmrim::parseRoster(p);MrimX86Trace("ROSTER parsed",(unsigned)contacts.size());unsigned count=0;debugLogA("MRIM roster: parsed=%u body=%u command=0x%04X",(unsigned)contacts.size(),(unsigned)p.body.size(),p.command);
+   for(const auto& entry:contacts){
++   if(m_chatEnabled && pmlmrim::isChatAddress(entry.email)){if(!(entry.flags&1u))EnsureChat(entry.email,entry.nickname);continue;}
+    MrimX86Trace("EnsureContact BEFORE");
+    MCONTACT c=EnsureContact(entry.email.c_str());
+    MrimX86Trace(c?"EnsureContact OK":"EnsureContact FAILED");
+@@ -253,9 +254,14 @@
+   ProtoBroadcastAsync(c,ACKTYPE_GETINFO,ACKRESULT_SUCCESS,(HANDLE)1,0);
+   return;
+  }
+- if(p.command==pmlmrim::ADD_CONTACT_ACK){debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
++ if(p.command==pmlmrim::ADD_CONTACT_ACK){
++  std::string title,join;{mir_cslock l(m_csPending);auto it=m_chatCreates.find(p.sequence);if(it!=m_chatCreates.end()){title=it->second;m_chatCreates.erase(it);}auto j=m_chatJoins.find(p.sequence);if(j!=m_chatJoins.end()){join=j->second;m_chatJoins.erase(j);}}
++  if(!join.empty()&&p.body.size()>=8&&p.body[0]==0&&p.body[1]==0&&p.body[2]==0&&p.body[3]==0){EnsureChat(join);}
++  if(!title.empty()){auto room=pmlmrim::parseChatAddAck(p);if(!room.empty())EnsureChat(room,title);else debugLogA("MRIM conference creation rejected seq=%u",p.sequence);}
++  debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
+  if(p.command==pmlmrim::USER_STATUS){
+   const auto s=pmlmrim::parseStatusUpdate(p);
++  if(m_chatEnabled && pmlmrim::isChatAddress(s.email))return;
+   auto c=EnsureContact(s.email.c_str());
+   if(c){
+    const WORD oldIconStatus = getWord(c,"Status",ID_STATUS_OFFLINE);
+@@ -334,6 +340,10 @@
+  if(p.command==pmlmrim::MESSAGE_ACK){
+   MrimX86Trace("MESSAGE parse BEFORE",p.command);
+   auto m=pmlmrim::parseIncomingMessage(p);
++  if(m.hasChat || (m_chatEnabled && pmlmrim::isChatAddress(m.sender))){
++   if(m_chatEnabled && pmlmrim::isChatAddress(m.sender))HandleChat(m);
++   if(!(m.flags&4u))SendPacket(pmlmrim::makeMessageReceived(++m_seq,m.id,m.sender,p.minor>=20));return;
++  }
+   MrimX86Trace("MESSAGE parsed",(unsigned)m.text.size());
+   debugLogA("MRIM incoming: id=%u flags=0x%08X sender=%s textBytes=%u rtfBytes=%u utf8Bytes=%u",m.id,m.flags,m.sender.c_str(),(unsigned)m.rawTextBytes,(unsigned)m.rawRtfBytes,(unsigned)m.text.size());
+   // MRIM NOTIFY (0x400) is typing activity, never a chat message.
+@@ -401,6 +411,7 @@
+  }
+ }
+ void CMrimProto::ServerThread(void*){
++ m_chatEnabled=getByte("EnableConferences",0)!=0;
+  T2Utf host(m_server);int port=m_port;if(port<1||port>65535)port=2041;
+  // Native MRIM port is normally 2041; port 2042 is a text redirector,
+  // NOT an MRIM socket. The redirector sends "host:port\n" then closes.
+@@ -439,7 +450,7 @@
+  else{
+  {mir_cslock l(m_csSend);m_hConn=conn;}
+  try{
+- SendPacket(pmlmrim::makeHello(++m_seq));
++ SendPacket(pmlmrim::makeHello(++m_seq,m_chatEnabled?20:15));
+  pmlmrim::Bytes pending;time_t lastPing=time(nullptr);
+  while(!m_stop){
+  NETLIBSELECT sel={};sel.dwTimeout=1000;sel.hReadConns[0]=conn;
+@@ -479,12 +490,12 @@
+   { mir_cslock lock(m_csPending);
+     for (const auto& item : m_pendingSearches) interrupted.push_back(item.second.handle);
+     m_pendingSearches.clear();
+-    m_pendingProfiles.clear();
++    m_pendingProfiles.clear();m_chatCreates.clear();m_chatJoins.clear();
+   }
+   for (HANDLE handle : interrupted)
+    ProtoBroadcastAck(0,ACKTYPE_SEARCH,ACKRESULT_FAILED,handle,0);
+  }
+- m_online=false;int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
+- for (auto &c : AccContacts()) { setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
++ m_online=false;Chat_Control(m_szModuleName,SESSION_OFFLINE);int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
++ for (auto &c : AccContacts()) { if(getByte(c,"ChatRoom",0))continue;setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
+  if(old!=ID_STATUS_OFFLINE)ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);
+ }
+--- a/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/stdafx.h
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/src/stdafx.h
+@@ -29,6 +29,8 @@
+ #include <m_avatars.h>
+ #include <m_skin.h>
+ #include <m_utils.h>
++#include <m_chat.h>
++#include <m_chat_int.h>
+ #include "resource.h"
+ #include "version.h"
+ #include "mrim_wire.h"
+--- /dev/null
++++ b/windows-xp-x86/0.96.7/protocols/PMLMRIM/tests/chat_codec_test.cpp
+@@ -0,0 +1,17 @@
++#include "mrim_session.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static std::string raw(const Bytes& b){return std::string(b.begin(),b.end());}
++int main(){
++ assert(isChatAddress("123@CHAT.AGENT"));assert(!isChatAddress("@chat.agent"));assert(!isChatAddress("x@chat.agent.example"));
++ Bytes b;put32(b,MC_MEMBERS);putString(b,std::string("\x22\x04\x35\x04\x41\x04\x42\x04",8));Bytes list;put32(list,2);putString(list,"a@example.org");putString(list,"b@example.org");putString(b,raw(list));putString(b,"a@example.org");auto c=parseMultiChat(raw(b));assert(c.name==u8"Тест"&&c.members.size()==2&&c.owner=="a@example.org");
++ b.resize(12);bool bad=false;try{parseMultiChat(raw(b));}catch(...){bad=true;}assert(bad);
++ Packet p;auto msg=makeChatMembersRequest(5,"123@chat.agent");assert(decodeOne(msg,p)&&p.minor==20&&p.command==MESSAGE&&p.body[2]==0x40&&p.body.back()==0);
++ Packet in;in.command=MESSAGE_ACK;in.minor=20;put32(in.body,1);put32(in.body,MULTICHAT_FLAG|0x00100000);putString(in.body,"123@chat.agent");putString(in.body,std::string("h\0i\0",4));putString(in.body,"");Bytes d;put32(d,MC_MESSAGE);putString(d,std::string("R\0",2));putString(d,"a@example.org");putString(in.body,raw(d));auto m=parseIncomingMessage(in);assert(m.hasChat&&m.text=="hi"&&m.chat.actor=="a@example.org");
++ auto login=makeLogin(1,"a@example.org","password");assert(decodeOne(login,p)&&p.minor==15);login=makeLogin(1,"a@example.org","password",ONLINE,"","","",20);assert(decodeOne(login,p)&&p.minor==20);
++ auto create=makeChatAttach(2,"","Test",{"a@example.org"});assert(decodeOne(create,p)&&p.command==ADD_CONTACT&&p.minor==20);
++ assert(decodeAuthReason("AgAAAAEAAABhBAAAAGgAaQA=",true)=="hi");assert(decodeAuthReason("Please authorize me",true)=="Please authorize me");
++ Packet roster;roster.command=CONTACT_LIST2;put32(roster.body,0);put32(roster.body,0);putString(roster.body,"us");putString(roster.body,"uussuus");put32(roster.body,0);put32(roster.body,0);putString(roster.body,"x@example.org");putString(roster.body,"X");put32(roster.body,1);put32(roster.body,1);putString(roster.body,"");auto r=parseRoster(roster);assert(r.size()==1&&r[0].hasServerFlags&&r[0].serverFlags==1);
++ std::cout<<"MRIM chat, roster and authorization codec tests passed\n";
++}
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/res/resource.rc
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/res/resource.rc
+@@ -21,6 +21,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
++ CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDD_OPTIONS DIALOGEX 0,0,190,158
+ STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD
+@@ -41,6 +42,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
++ CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDI_PMLMRIM ICON "pmlmrim.ico"
+ 
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -122,14 +122,57 @@
+  if(s.email.find('@')==std::string::npos)throw std::runtime_error("invalid presence address");
+  return s;
+ }
++bool isChatAddress(const std::string& address) {
++ const std::string suffix="@chat.agent";
++ if(address.size()<=suffix.size()) return false;
++ for(size_t j=0;j<suffix.size();++j){unsigned char c=address[address.size()-suffix.size()+j]; if(c>='A'&&c<='Z')c+=32; if(c!=suffix[j])return false;}
++ return address.find('@')==address.size()-suffix.size();
++}
++MultiChat parseMultiChat(const std::string& raw) {
++ Bytes b(raw.begin(),raw.end()); size_t i=0; MultiChat c; c.type=u32(b,i);
++ const auto name=str(b,i); c.name=utf16leToUtf8(name);
++ auto members=[&](){const auto list=str(b,i);Bytes buf(list.begin(),list.end());size_t j=0;const auto n=u32(buf,j);if(n>10000||n>(buf.size()-j)/4)throw std::runtime_error("invalid multichat member count");for(uint32_t k=0;k<n;++k)c.members.push_back(str(buf,j));if(j!=buf.size())throw std::runtime_error("trailing multichat member data");};
++ switch(c.type){
++ case MC_MESSAGE: case MC_ATTACHED: case MC_DETACHED: case MC_INVITE: c.actor=str(b,i);break;
++ case MC_MEMBERS: members(); if(i<b.size())c.owner=str(b,i);break;
++ case MC_ADD_MEMBERS: c.actor=str(b,i);members();break;
++ case MC_DESTROYED: break;
++ default: break; // Future control types never become private messages.
++ }
++ return c;
++}
++Bytes makeChatMembersRequest(uint32_t seq,const std::string& room){
++ if(!isChatAddress(room))throw std::runtime_error("invalid chat address");
++ Packet p;p.minor=20;p.sequence=seq;p.command=MESSAGE;put32(p.body,MULTICHAT_FLAG);putString(p.body,room);putString(p.body,"");putString(p.body,"");
++ Bytes data;put32(data,MC_GET_MEMBERS);putString(p.body,std::string(data.begin(),data.end()));return encode(p);
++}
++Bytes makeChatAttach(uint32_t seq,const std::string& room,const std::string& title,const std::vector<std::string>& members){
++ if(!room.empty()&&!isChatAddress(room))throw std::runtime_error("invalid chat address");
++ if(members.size()>10000)throw std::runtime_error("too many members");
++ Packet p;p.minor=20;p.sequence=seq;p.command=ADD_CONTACT;
++ put32(p.body,0x280u);put32(p.body,0);putString(p.body,room);putString(p.body,utf8ToUtf16le(title));putString(p.body,"");putString(p.body,"");put32(p.body,room.empty()?0:2);
++ Bytes list;put32(list,(uint32_t)members.size());for(const auto& m:members)putString(list,m);Bytes data;putString(data,std::string(list.begin(),list.end()));putString(p.body,std::string(data.begin(),data.end()));return encode(p);
++}
++std::string parseChatAddAck(const Packet& p){if(p.command!=ADD_CONTACT_ACK)throw std::runtime_error("expected add ack");size_t i=0;auto status=u32(p.body,i);u32(p.body,i);if(status||i==p.body.size())return {};auto room=str(p.body,i);return isChatAddress(room)?room:std::string();}
++std::string decodeAuthReason(const std::string& text,bool unicode){
++ try {
++  static const std::string alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  Bytes b; uint32_t bits=0;int count=0;bool padding=false;
++  for(char c:text){if(c==' '||c=='\r'||c=='\n'||c=='\t')continue;if(c=='='){padding=true;continue;}auto at=alphabet.find(c);if(padding||at==std::string::npos)return text;bits=(bits<<6)|uint32_t(at);count+=6;if(count>=8){count-=8;b.push_back(uint8_t(bits>>count));}}
++  size_t i=0;if(u32(b,i)!=2)return text;str(b,i);const auto reason=str(b,i);if(i!=b.size())return text;
++  return unicode?utf16leToUtf8(reason):mrimTextToUtf8(reason);
++ }catch(const std::exception&){return text;}
++}
+ IncomingMessage parseIncomingMessage(const Packet& p){if(p.command!=MESSAGE_ACK)throw std::runtime_error("expected MESSAGE_ACK");size_t i=0;IncomingMessage m;m.id=u32(p.body,i);m.flags=u32(p.body,i);m.sender=str(p.body,i);
+  std::string rawText=str(p.body,i);
+  m.rawTextBytes=rawText.size();
+  // MRIM v1.16 flag: some peers send UTF-16LE even if our own login uses CP1251.
+  // The Unicode message flag applies to the message body, not to sender or RTF.
+- m.text=(m.flags&0x00100000u)?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
++ m.text=((m.flags&0x00100000u) || (p.minor>=20 && isChatAddress(m.sender) && !(m.flags&0x00200000u)))?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
+  std::string rawRtf=str(p.body,i);
+  m.rawRtfBytes=rawRtf.size();
++ if(m.flags&8u){auto reason=decodeAuthReason(m.text,p.minor>=17 && !(m.flags&0x00200000u));if(reason==m.text && !rawRtf.empty()) {auto decoded=decodeAuthReason(rawRtf,p.minor>=17 && !(m.flags&0x00200000u));if(decoded!=rawRtf)reason=decoded;}m.text=reason;}
++ if((m.flags&MULTICHAT_FLAG) || (p.minor>=20 && isChatAddress(m.sender) && i<p.body.size())){m.chat=parseMultiChat(str(p.body,i));m.hasChat=true;}
+  return m;}
+ std::string parseLoginRejection(const Packet& p){if(p.command!=LOGIN_REJ)throw std::runtime_error("expected LOGIN_REJ");size_t i=0;return str(p.body,i);}
+ Bytes makeTextMessage(uint32_t seq,const std::string& recipient,const std::string& text, bool preferUtf16){
+@@ -155,7 +198,7 @@
+ }
+ 
+ namespace pmlmrim {
+-Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; put32(p.body,messageId); putString(p.body,sender); return encode(p); }
++Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender, bool standard) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; if(standard){p.minor=20;putString(p.body,sender);put32(p.body,messageId);}else{put32(p.body,messageId);putString(p.body,sender);}return encode(p); }
+ }
+ 
+ namespace pmlmrim {
+@@ -227,10 +270,10 @@
+   for(size_t k=0;k<mask.size();++k){
+    if(mask[k]=='u'){
+     const uint32_t value=u32(p.body,i);
+-    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==5)contact->status=value;}
++    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_session.h
+@@ -3,14 +3,23 @@
+ #include <string>
+ #include <map>
+ namespace pmlmrim {
+-struct RosterContact { std::string email, nickname, groupName; uint32_t status=0, flags=0, group=0; std::string xstatusUri, xstatusTitle, xstatusDescription; };
++struct RosterContact { std::string email, nickname, groupName; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
+ std::vector<RosterContact> parseRoster(const Packet&);
+ Bytes makeAddContact(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationGrant(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationRequest(uint32_t seq, const std::string& email, const std::string& reason);
+ struct HelloAck { uint32_t pingSeconds=0; };
+ struct StatusUpdate { uint32_t status=0; std::string email, xstatusUri, xstatusTitle, xstatusDescription, userAgent; };
+-struct IncomingMessage { uint32_t id=0, flags=0; std::string sender, text; size_t rawTextBytes=0, rawRtfBytes=0; };
++constexpr uint32_t MULTICHAT_FLAG=0x00400000u;
++enum MultiChatType : uint32_t { MC_MESSAGE=0, MC_GET_MEMBERS=1, MC_MEMBERS=2, MC_ADD_MEMBERS=3, MC_ATTACHED=4, MC_DETACHED=5, MC_DESTROYED=6, MC_INVITE=7 };
++bool isChatAddress(const std::string&);
++struct MultiChat { uint32_t type=0; std::string name, actor, owner; std::vector<std::string> members; };
++MultiChat parseMultiChat(const std::string&);
++std::string decodeAuthReason(const std::string&,bool unicode);
++Bytes makeChatMembersRequest(uint32_t, const std::string&);
++Bytes makeChatAttach(uint32_t, const std::string&, const std::string&, const std::vector<std::string>& = {});
++std::string parseChatAddAck(const Packet&);
++struct IncomingMessage { uint32_t id=0, flags=0; std::string sender, text; MultiChat chat; bool hasChat=false; size_t rawTextBytes=0, rawRtfBytes=0; };
+ HelloAck parseHelloAck(const Packet&);
+ StatusUpdate parseStatusUpdate(const Packet&);
+ IncomingMessage parseIncomingMessage(const Packet&);
+@@ -18,7 +27,7 @@
+ std::string mrimTextToUtf8(const std::string&);
+ std::string utf8ToMrimText(const std::string&);
+ std::string utf8ToMrimUnicode(const std::string&);
+-Bytes makeMessageReceived(uint32_t sequence, uint32_t messageId, const std::string& sender);
++Bytes makeMessageReceived(uint32_t sequence, uint32_t messageId, const std::string& sender, bool standard=false);
+ Bytes makeTextMessage(uint32_t sequence, const std::string& recipient, const std::string& utf8Text, bool preferUtf16 = true);
+ }
+ 
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.cpp
+@@ -25,14 +25,16 @@
+ }
+ Bytes makeHello(uint32_t seq, uint16_t minor) { Packet p; p.minor=minor; p.sequence=seq; p.command=HELLO; return encode(p); }
+ Bytes makeLogin(uint32_t seq, const std::string& email, const std::string& password, uint32_t status,
+- const std::string& uri, const std::string& title, const std::string& description) {
++ const std::string& uri, const std::string& title, const std::string& description, uint16_t minor) {
+  // MRIM 1.15 (MRA 5.0) requires LOGIN2 with X-status and capabilities.
+- Packet p; p.sequence=seq; p.command=LOGIN2;
++ Packet p; p.minor=minor; p.sequence=seq; p.command=LOGIN2;
+  putString(p.body,email); putString(p.body,password); put32(p.body,status);
+  putString(p.body,uri.empty() ? (status==AWAY ? "STATUS_AWAY" : "STATUS_ONLINE") : uri);
+  putString(p.body,title); putString(p.body,description);
+  put32(p.body,0x02DFu); // capabilities are UL in LOGIN2, unlike CHANGE_STATUS
+  putString(p.body,"client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
++ if(minor>=16)putString(p.body,"ru");
++ if(minor>=20){putString(p.body,"");putString(p.body,"");}
+  putString(p.body,"MRA 5.0 (build 2000);");
+  return encode(p);
+ }
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
+@@ -18,7 +18,7 @@
+ bool decodeOne(Bytes& incoming, Packet& out); // false = incomplete; retains buffer
+ Bytes makeHello(uint32_t sequence, uint16_t minor=15);
+ Bytes makeLogin(uint32_t sequence, const std::string& email, const std::string& password, uint32_t status=ONLINE,
+- const std::string& uri = {}, const std::string& title = {}, const std::string& description = {});
++ const std::string& uri = {}, const std::string& title = {}, const std::string& description = {}, uint16_t minor=15);
+ Bytes makeStatus(uint32_t sequence, uint32_t status);
+ Bytes makePing(uint32_t sequence);
+ }
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/options.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/options.cpp
+@@ -7,6 +7,7 @@
+ class CMrimAccountDlg : public CProtoDlgBase<CMrimProto> {
+  CCtrlEdit email, password, server, port, avatarServer, avatarPort;
+  CCtrlCombo messageEncoding;
++ CCtrlCheck enableConferences;
+  CMrimProto* m_account;
+ 
+ protected:
+@@ -15,6 +16,7 @@
+   messageEncoding.AddString(L"UTF-16LE (recommended)", 1);
+   messageEncoding.AddString(L"Windows-1251 (legacy)", 0);
+   // Ensure that a new account defaults to Unicode, but keep saved selection.
++  CheckDlgButton(GetHwnd(),IDC_ENABLE_CONFERENCES,m_account->getByte("EnableConferences",0)?BST_CHECKED:BST_UNCHECKED);
+   messageEncoding.SelectData(m_account->getByte("MessageEncoding", 1) == 0 ? 0 : 1);
+   return true;
+  }
+@@ -23,6 +25,7 @@
+   if (!CProtoDlgBase<CMrimProto>::OnApply()) return false;
+   const LPARAM mode = messageEncoding.GetCurData();
+   if (mode != 0 && mode != 1) return false;
++  m_account->setByte("EnableConferences",IsDlgButtonChecked(GetHwnd(),IDC_ENABLE_CONFERENCES)==BST_CHECKED?1:0);
+   m_account->setByte("MessageEncoding", static_cast<BYTE>(mode));
+   return true;
+  }
+@@ -32,7 +35,7 @@
+   email(this, IDC_EMAIL), password(this, IDC_PASSWORD),
+   server(this, IDC_SERVER), port(this, IDC_PORT),
+   avatarServer(this, IDC_AVATAR_SERVER), avatarPort(this, IDC_AVATAR_PORT),
+-  messageEncoding(this, IDC_MESSAGE_ENCODING), m_account(p) {
++  messageEncoding(this, IDC_MESSAGE_ENCODING), enableConferences(this, IDC_ENABLE_CONFERENCES), m_account(p) {
+   CreateLink(email, "Email", L"");
+   CreateLink(password, "Password", L"");
+   CreateLink(server, p->m_server);
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.cpp
+@@ -187,6 +187,16 @@
+ #endif
+ }
+ void CMrimProto::OnModulesLoaded(){
++ GCREGISTER reg={};reg.pszModule=m_szModuleName;reg.ptszDispName=m_tszUserName;reg.iMaxText=4096;Chat_Register(&reg);
++ HookProtoEvent(ME_GC_EVENT,&CMrimProto::OnChatEvent);
++ CreateProtoService("/RetryAuth",&CMrimProto::OnRetryAuth);
++ CreateProtoService("/CreateChat",&CMrimProto::OnCreateChat);
++ CreateProtoService("/JoinChat",&CMrimProto::OnJoinChat);
++ HookProtoEvent(ME_CLIST_PREBUILDCONTACTMENU,&CMrimProto::OnPreBuildContactMenu);
++ if(!m_hRetryAuthMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Request authorization again");CMStringA service(FORMAT,"%s/RetryAuth",m_szModuleName);mi.pszService=service.GetBuffer();m_hRetryAuthMenu=Menu_AddContactMenuItem(&mi);}
++ if(!m_hCreateChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Create MRIM conference");CMStringA service(FORMAT,"%s/CreateChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hCreateChatMenu=Menu_AddContactMenuItem(&mi);}
++ if(!m_hJoinChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Join / refresh MRIM conference");CMStringA service(FORMAT,"%s/JoinChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hJoinChatMenu=Menu_AddContactMenuItem(&mi);}
++
+  setAllContactStatuses(ID_STATUS_OFFLINE);
+  HookProtoEvent(ME_USERINFO_INITIALISE,&CMrimProto::OnUserInfoInit);
+  EnsureXStatusMenu();
+@@ -200,6 +210,7 @@
+  // Repair contacts imported by older builds as temporary/hidden. Only touch
+  // contacts belonging to this protocol, not the user's other accounts.
+  for(auto& c:AccContacts()){
++  if(getByte(c,"ChatRoom",0))continue;
+   {
+    if(getMStringA(c,"Email").IsEmpty()){
+     CMStringA oldEmail=getMStringA(c,"e-mail");
+@@ -549,6 +560,7 @@
+  // An offline transition does not necessarily trigger USER_STATUS per buddy.
+  // Clear this protocol's extra icons explicitly on disconnect.
+  for (auto &c : AccContacts()) {
++  if(getByte(c,"ChatRoom",0))continue;
+   setByte(c, "XStatusActive", 0);
+   ApplyXStatusIcon(c);
+  }
+@@ -578,7 +590,7 @@
+ #endif
+ }
+ 
+-MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email))return c;return 0;}
++MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!getByte(c,"ChatRoom",0) && (!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email)))return c;return 0;}
+ MCONTACT CMrimProto::EnsureContact(const char* email)
+ {
+  MrimContactDiag("Ensure ENTER");
+@@ -834,3 +846,91 @@
+  GetInfo(*contact,0);
+ }
+ 
++
++// Chat contacts are owned by Miranda's chat subsystem, not by the buddy importer.
++static void MrimChatEvent(SESSION_INFO* si,int type,const std::string& actor,const std::string& text,const std::string& own,bool log=true)
++{
++ if(!si)return;
++ auto uid=ptrW(mir_utf8decodeW(actor.c_str()));
++ auto message=ptrW(mir_utf8decodeW(text.c_str()));
++ GCEVENT e={};e.si=si;e.iType=type;e.pszUID.w=uid.get();e.pszNick.w=uid.get();e.pszText.w=message.get();
++ e.pszStatus.w=TranslateT("Members");e.bIsMe=!actor.empty()&&!mir_strcmpi(actor.c_str(),own.c_str());
++ e.dwFlags=log?GCEF_ADDTOLOG:GCEF_SILENT;e.time=(uint32_t)time(nullptr);Chat_Event(&e);
++}
++SESSION_INFO* CMrimProto::EnsureChat(const std::string& room,const std::string& title,bool request)
++{
++ if(!m_chatEnabled||!pmlmrim::isChatAddress(room))return nullptr;
++ auto id=ptrW(mir_utf8decodeW(room.c_str()));
++ auto name=ptrW(mir_utf8decodeW((title.empty()?room:title).c_str()));
++ auto si=Chat_Find(id.get(),m_szModuleName);
++ bool refresh=!si || si->wStatus==ID_STATUS_OFFLINE;
++ if(!si){si=Chat_NewSession(GCW_CHATROOM,m_szModuleName,id.get(),name.get());if(!si)return nullptr;Chat_AddGroup(si,TranslateT("Members"));Chat_Control(si,SESSION_INITDONE);}
++ else if(!title.empty())Chat_ChangeSessionName(si,name.get());
++ Chat_Control(si,SESSION_ONLINE);
++ if(refresh && request)SendPacket(pmlmrim::makeChatMembersRequest(++m_seq,room));
++ return si;
++}
++void CMrimProto::HandleChat(const pmlmrim::IncomingMessage& m)
++{
++ const auto& c=m.chat;auto si=EnsureChat(m.sender,c.name, !m.hasChat || (c.type!=pmlmrim::MC_MEMBERS && c.type!=pmlmrim::MC_INVITE && c.type!=pmlmrim::MC_DESTROYED && c.type!=pmlmrim::MC_DETACHED));if(!si)return;
++ const std::string own=getMStringA("Email").c_str();
++ auto member=[&](const std::string& who,bool add,bool log){if(who.empty())return;auto uid=ptrW(mir_utf8decodeW(who.c_str()));bool exists=false;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())if(!mir_wstrcmpi(u->pszUID,uid.get())){exists=true;break;}}if(add!=exists)MrimChatEvent(si,add?GC_EVENT_JOIN:GC_EVENT_PART,who,"",own,log);};
++ if(!m.hasChat){if(!m.text.empty())MrimChatEvent(si,GC_EVENT_MESSAGE,m.sender,m.text,own);return;}
++ switch(c.type){
++ case pmlmrim::MC_MESSAGE:
++  if(!c.actor.empty()&&!m.text.empty()&&mir_strcmpi(c.actor.c_str(),own.c_str())){member(c.actor,true,false);MrimChatEvent(si,GC_EVENT_MESSAGE,c.actor,m.text,own);}break;
++ case pmlmrim::MC_MEMBERS:{
++  std::vector<std::string> old;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())old.push_back(T2Utf(u->pszUID).get());}
++  for(const auto& who:old){bool found=false;for(const auto& now:c.members)if(!mir_strcmpi(who.c_str(),now.c_str())){found=true;break;}if(!found)member(who,false,false);}
++  for(const auto& who:c.members)member(who,true,false);break;}
++ case pmlmrim::MC_ADD_MEMBERS:for(const auto& who:c.members)member(who,true,true);break;
++ case pmlmrim::MC_ATTACHED:member(c.actor,true,true);break;
++ case pmlmrim::MC_DETACHED:member(c.actor,false,true);if(!mir_strcmpi(c.actor.c_str(),own.c_str()))Chat_Control(si,SESSION_OFFLINE);break;
++ case pmlmrim::MC_DESTROYED:Chat_Control(si,SESSION_OFFLINE);break;
++ case pmlmrim::MC_INVITE:member(c.actor,true,false);Chat_Control(si,SESSION_OFFLINE);Chat_SetStatusbarText(si,TranslateT("Invitation received. Use Join / refresh MRIM conference in the contact menu."));Chat_Control(si,WINDOW_VISIBLE);break;
++ default:break;
++ }
++}
++int __cdecl CMrimProto::OnChatEvent(WPARAM,LPARAM lp)
++{
++ auto e=(GCHOOK*)lp;if(!e||!e->si||mir_strcmp(e->si->pszModule,m_szModuleName)||!m_chatEnabled||!m_online)return 0;
++ const std::string room=T2Utf(e->si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 0;
++ if(e->iType==GC_USER_MESSAGE && e->si->wStatus!=ID_STATUS_OFFLINE && e->ptszText && *e->ptszText){
++  try{const std::string text=T2Utf(e->ptszText).get();auto packet=pmlmrim::makeTextMessage(++m_seq,room,text,getByte("MessageEncoding",1)!=0);packet[4]=20;
++   if(SendPacket(packet)){const std::string own=getMStringA("Email").c_str();MrimChatEvent(e->si,GC_EVENT_MESSAGE,own,text,own);}
++   else Chat_SetStatusbarText(e->si,TranslateT("Network send failed"));
++  }catch(...){Chat_SetStatusbarText(e->si,TranslateT("Message encoding failed"));}
++ }
++ return 0;
++}
++int __cdecl CMrimProto::OnPreBuildContactMenu(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;bool buddy=c&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&!getByte(c,"ChatRoom",0)&&!pmlmrim::isChatAddress(getMStringA(c,"Email").c_str());
++ if(m_hRetryAuthMenu)Menu_ShowItem(m_hRetryAuthMenu,buddy&&m_online&&getByte(c,"Auth",0));
++ if(m_hCreateChatMenu)Menu_ShowItem(m_hCreateChatMenu,buddy&&m_online&&m_chatEnabled);
++ if(m_hJoinChatMenu)Menu_ShowItem(m_hJoinChatMenu,c&&m_online&&m_chatEnabled&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&getByte(c,"ChatRoom",0));
++ return 0;
++}
++INT_PTR __cdecl CMrimProto::OnRetryAuth(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0)||!getByte(c,"Auth",0))return 1;
++ return AuthRequest(c,TranslateT("Please authorize me"));
++}
++INT_PTR __cdecl CMrimProto::OnCreateChat(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0))return 1;
++ const std::string peer=getMStringA(c,"Email").c_str();if(peer.empty()||pmlmrim::isChatAddress(peer))return 1;
++ const std::string title=std::string("Conference: ")+peer;const uint32_t seq=++m_seq;
++ try{auto packet=pmlmrim::makeChatAttach(seq,"",title,{peer});{mir_cslock l(m_csPending);m_chatCreates[seq]=title;}if(SendPacket(packet))return 0;}catch(...){}
++ {mir_cslock l(m_csPending);m_chatCreates.erase(seq);}return 1;
++}
++
++INT_PTR __cdecl CMrimProto::OnJoinChat(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||!getByte(c,"ChatRoom",0))return 1;
++ auto si=Chat_Find(c,m_szModuleName);if(!si)return 1;const std::string room=T2Utf(si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 1;
++ const uint32_t seq=++m_seq;
++ try{if(si->wStatus!=ID_STATUS_OFFLINE)return SendPacket(pmlmrim::makeChatMembersRequest(seq,room))?0:1;
++  auto packet=pmlmrim::makeChatAttach(seq,room,T2Utf(si->ptszName).get());{mir_cslock l(m_csPending);m_chatJoins[seq]=room;}if(SendPacket(packet))return 0;
++ }catch(...){} {mir_cslock l(m_csPending);m_chatJoins.erase(seq);}return 1;
++}
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/proto.h
+@@ -49,6 +49,16 @@
+  struct PendingSearch { HANDLE handle; std::wstring email; DWORD started; };
+  std::map<uint32_t, PendingSearch> m_pendingSearches;
+ 
++ bool m_chatEnabled=false; // fixed at connection start
++ HGENMENU m_hRetryAuthMenu=nullptr, m_hCreateChatMenu=nullptr, m_hJoinChatMenu=nullptr;
++ SESSION_INFO* EnsureChat(const std::string&,const std::string& = {},bool request=true);
++ void HandleChat(const pmlmrim::IncomingMessage&);
++ int __cdecl OnChatEvent(WPARAM,LPARAM);
++ int __cdecl OnPreBuildContactMenu(WPARAM,LPARAM);
++ INT_PTR __cdecl OnRetryAuth(WPARAM,LPARAM);
++ INT_PTR __cdecl OnCreateChat(WPARAM,LPARAM);
++ INT_PTR __cdecl OnJoinChat(WPARAM,LPARAM);
++ std::map<uint32_t,std::string> m_chatCreates, m_chatJoins;
+  HGENMENU m_hXStatusMenu = nullptr;
+  std::wstring m_xStatusMenuLabel;
+  void EnsureXStatusMenu();
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/resource.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/resource.h
+@@ -13,3 +13,5 @@
+ #define IDC_AVATAR_PORT 117
+ 
+ #define IDC_MESSAGE_ENCODING 118
++
++#define IDC_ENABLE_CONFERENCES 119
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/server.cpp
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/server.cpp
+@@ -64,12 +64,13 @@
+   extended ? 4u : ToMrimStatus(m_iDesiredStatus),
+   extended ? uri.c_str() : "",
+   extended ? pmlmrim::utf8ToMrimText(title.c_str()) : std::string(),
+-  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string()));return;}
++  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string(),m_chatEnabled?20:15));return;}
+  if(p.command==pmlmrim::LOGIN_ACK){MrimX86Trace("LOGIN_ACK (not roster confirmation)");m_online=true;int old=m_iStatus;m_iStatus=m_iDesiredStatus;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return;}
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+   MrimX86Trace("ROSTER parse BEFORE",p.command);auto contacts=pmlmrim::parseRoster(p);MrimX86Trace("ROSTER parsed",(unsigned)contacts.size());unsigned count=0;debugLogA("MRIM roster: parsed=%u body=%u command=0x%04X",(unsigned)contacts.size(),(unsigned)p.body.size(),p.command);
+   for(const auto& entry:contacts){
++   if(m_chatEnabled && pmlmrim::isChatAddress(entry.email)){if(!(entry.flags&1u))EnsureChat(entry.email,entry.nickname);continue;}
+    MrimX86Trace("EnsureContact BEFORE");
+    MCONTACT c=EnsureContact(entry.email.c_str());
+    MrimX86Trace(c?"EnsureContact OK":"EnsureContact FAILED");
+@@ -242,9 +243,14 @@
+   ProtoBroadcastAsync(c,ACKTYPE_GETINFO,ACKRESULT_SUCCESS,(HANDLE)1,0);
+   return;
+  }
+- if(p.command==pmlmrim::ADD_CONTACT_ACK){debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
++ if(p.command==pmlmrim::ADD_CONTACT_ACK){
++  std::string title,join;{mir_cslock l(m_csPending);auto it=m_chatCreates.find(p.sequence);if(it!=m_chatCreates.end()){title=it->second;m_chatCreates.erase(it);}auto j=m_chatJoins.find(p.sequence);if(j!=m_chatJoins.end()){join=j->second;m_chatJoins.erase(j);}}
++  if(!join.empty()&&p.body.size()>=8&&p.body[0]==0&&p.body[1]==0&&p.body[2]==0&&p.body[3]==0){EnsureChat(join);}
++  if(!title.empty()){auto room=pmlmrim::parseChatAddAck(p);if(!room.empty())EnsureChat(room,title);else debugLogA("MRIM conference creation rejected seq=%u",p.sequence);}
++  debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
+  if(p.command==pmlmrim::USER_STATUS){
+   const auto s=pmlmrim::parseStatusUpdate(p);
++  if(m_chatEnabled && pmlmrim::isChatAddress(s.email))return;
+   auto c=EnsureContact(s.email.c_str());
+   if(c){
+    const WORD oldIconStatus = getWord(c,"Status",ID_STATUS_OFFLINE);
+@@ -323,6 +329,10 @@
+  if(p.command==pmlmrim::MESSAGE_ACK){
+   MrimX86Trace("MESSAGE parse BEFORE",p.command);
+   auto m=pmlmrim::parseIncomingMessage(p);
++  if(m.hasChat || (m_chatEnabled && pmlmrim::isChatAddress(m.sender))){
++   if(m_chatEnabled && pmlmrim::isChatAddress(m.sender))HandleChat(m);
++   if(!(m.flags&4u))SendPacket(pmlmrim::makeMessageReceived(++m_seq,m.id,m.sender,p.minor>=20));return;
++  }
+   MrimX86Trace("MESSAGE parsed",(unsigned)m.text.size());
+   debugLogA("MRIM incoming: id=%u flags=0x%08X sender=%s textBytes=%u rtfBytes=%u utf8Bytes=%u",m.id,m.flags,m.sender.c_str(),(unsigned)m.rawTextBytes,(unsigned)m.rawRtfBytes,(unsigned)m.text.size());
+   // MRIM NOTIFY (0x400) is typing activity, never a chat message.
+@@ -390,13 +400,14 @@
+  }
+ }
+ void CMrimProto::ServerThread(void*){
++ m_chatEnabled=getByte("EnableConferences",0)!=0;
+  T2Utf host(m_server);int port=m_port;if(port<1||port>65535)port=2042;
+  HNETLIBCONN conn=Netlib_OpenConnection(m_hNetlibUser,host,port,20);
+  if(!conn){debugLogA("MRIM connect failed: %s:%d",host.get(),port);ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_NONETWORK);}
+  else{
+  {mir_cslock l(m_csSend);m_hConn=conn;}
+  try{
+- SendPacket(pmlmrim::makeHello(++m_seq));
++ SendPacket(pmlmrim::makeHello(++m_seq,m_chatEnabled?20:15));
+  pmlmrim::Bytes pending;time_t lastPing=time(nullptr);
+  while(!m_stop){
+  NETLIBSELECT sel={};sel.dwTimeout=1000;sel.hReadConns[0]=conn;
+@@ -436,12 +447,12 @@
+   { mir_cslock lock(m_csPending);
+     for (const auto& item : m_pendingSearches) interrupted.push_back(item.second.handle);
+     m_pendingSearches.clear();
+-    m_pendingProfiles.clear();
++    m_pendingProfiles.clear();m_chatCreates.clear();m_chatJoins.clear();
+   }
+   for (HANDLE handle : interrupted)
+    ProtoBroadcastAck(0,ACKTYPE_SEARCH,ACKRESULT_FAILED,handle,0);
+  }
+- m_online=false;int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
+- for (auto &c : AccContacts()) { setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
++ m_online=false;Chat_Control(m_szModuleName,SESSION_OFFLINE);int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
++ for (auto &c : AccContacts()) { if(getByte(c,"ChatRoom",0))continue;setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
+  if(old!=ID_STATUS_OFFLINE)ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);
+ }
+--- a/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/stdafx.h
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/src/stdafx.h
+@@ -29,6 +29,8 @@
+ #include <m_avatars.h>
+ #include <m_skin.h>
+ #include <m_utils.h>
++#include <m_chat.h>
++#include <m_chat_int.h>
+ #include "resource.h"
+ #include "version.h"
+ #include "mrim_wire.h"
+--- /dev/null
++++ b/windows-xp-x86/0.96.8/protocols/PMLMRIM/tests/chat_codec_test.cpp
+@@ -0,0 +1,17 @@
++#include "mrim_session.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static std::string raw(const Bytes& b){return std::string(b.begin(),b.end());}
++int main(){
++ assert(isChatAddress("123@CHAT.AGENT"));assert(!isChatAddress("@chat.agent"));assert(!isChatAddress("x@chat.agent.example"));
++ Bytes b;put32(b,MC_MEMBERS);putString(b,std::string("\x22\x04\x35\x04\x41\x04\x42\x04",8));Bytes list;put32(list,2);putString(list,"a@example.org");putString(list,"b@example.org");putString(b,raw(list));putString(b,"a@example.org");auto c=parseMultiChat(raw(b));assert(c.name==u8"Тест"&&c.members.size()==2&&c.owner=="a@example.org");
++ b.resize(12);bool bad=false;try{parseMultiChat(raw(b));}catch(...){bad=true;}assert(bad);
++ Packet p;auto msg=makeChatMembersRequest(5,"123@chat.agent");assert(decodeOne(msg,p)&&p.minor==20&&p.command==MESSAGE&&p.body[2]==0x40&&p.body.back()==0);
++ Packet in;in.command=MESSAGE_ACK;in.minor=20;put32(in.body,1);put32(in.body,MULTICHAT_FLAG|0x00100000);putString(in.body,"123@chat.agent");putString(in.body,std::string("h\0i\0",4));putString(in.body,"");Bytes d;put32(d,MC_MESSAGE);putString(d,std::string("R\0",2));putString(d,"a@example.org");putString(in.body,raw(d));auto m=parseIncomingMessage(in);assert(m.hasChat&&m.text=="hi"&&m.chat.actor=="a@example.org");
++ auto login=makeLogin(1,"a@example.org","password");assert(decodeOne(login,p)&&p.minor==15);login=makeLogin(1,"a@example.org","password",ONLINE,"","","",20);assert(decodeOne(login,p)&&p.minor==20);
++ auto create=makeChatAttach(2,"","Test",{"a@example.org"});assert(decodeOne(create,p)&&p.command==ADD_CONTACT&&p.minor==20);
++ assert(decodeAuthReason("AgAAAAEAAABhBAAAAGgAaQA=",true)=="hi");assert(decodeAuthReason("Please authorize me",true)=="Please authorize me");
++ Packet roster;roster.command=CONTACT_LIST2;put32(roster.body,0);put32(roster.body,0);putString(roster.body,"us");putString(roster.body,"uussuus");put32(roster.body,0);put32(roster.body,0);putString(roster.body,"x@example.org");putString(roster.body,"X");put32(roster.body,1);put32(roster.body,1);putString(roster.body,"");auto r=parseRoster(roster);assert(r.size()==1&&r[0].hasServerFlags&&r[0].serverFlags==1);
++ std::cout<<"MRIM chat, roster and authorization codec tests passed\n";
++}
+--- a/x64/0.96.7/protocols/PMLMRIM/res/resource.rc
++++ b/x64/0.96.7/protocols/PMLMRIM/res/resource.rc
+@@ -21,6 +21,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
++ CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDD_OPTIONS DIALOGEX 0,0,190,158
+ STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD
+@@ -41,6 +42,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
++ CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDI_PMLMRIM ICON "pmlmrim.ico"
+ 
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -122,14 +122,57 @@
+  if(s.email.find('@')==std::string::npos)throw std::runtime_error("invalid presence address");
+  return s;
+ }
++bool isChatAddress(const std::string& address) {
++ const std::string suffix="@chat.agent";
++ if(address.size()<=suffix.size()) return false;
++ for(size_t j=0;j<suffix.size();++j){unsigned char c=address[address.size()-suffix.size()+j]; if(c>='A'&&c<='Z')c+=32; if(c!=suffix[j])return false;}
++ return address.find('@')==address.size()-suffix.size();
++}
++MultiChat parseMultiChat(const std::string& raw) {
++ Bytes b(raw.begin(),raw.end()); size_t i=0; MultiChat c; c.type=u32(b,i);
++ const auto name=str(b,i); c.name=utf16leToUtf8(name);
++ auto members=[&](){const auto list=str(b,i);Bytes buf(list.begin(),list.end());size_t j=0;const auto n=u32(buf,j);if(n>10000||n>(buf.size()-j)/4)throw std::runtime_error("invalid multichat member count");for(uint32_t k=0;k<n;++k)c.members.push_back(str(buf,j));if(j!=buf.size())throw std::runtime_error("trailing multichat member data");};
++ switch(c.type){
++ case MC_MESSAGE: case MC_ATTACHED: case MC_DETACHED: case MC_INVITE: c.actor=str(b,i);break;
++ case MC_MEMBERS: members(); if(i<b.size())c.owner=str(b,i);break;
++ case MC_ADD_MEMBERS: c.actor=str(b,i);members();break;
++ case MC_DESTROYED: break;
++ default: break; // Future control types never become private messages.
++ }
++ return c;
++}
++Bytes makeChatMembersRequest(uint32_t seq,const std::string& room){
++ if(!isChatAddress(room))throw std::runtime_error("invalid chat address");
++ Packet p;p.minor=20;p.sequence=seq;p.command=MESSAGE;put32(p.body,MULTICHAT_FLAG);putString(p.body,room);putString(p.body,"");putString(p.body,"");
++ Bytes data;put32(data,MC_GET_MEMBERS);putString(p.body,std::string(data.begin(),data.end()));return encode(p);
++}
++Bytes makeChatAttach(uint32_t seq,const std::string& room,const std::string& title,const std::vector<std::string>& members){
++ if(!room.empty()&&!isChatAddress(room))throw std::runtime_error("invalid chat address");
++ if(members.size()>10000)throw std::runtime_error("too many members");
++ Packet p;p.minor=20;p.sequence=seq;p.command=ADD_CONTACT;
++ put32(p.body,0x280u);put32(p.body,0);putString(p.body,room);putString(p.body,utf8ToUtf16le(title));putString(p.body,"");putString(p.body,"");put32(p.body,room.empty()?0:2);
++ Bytes list;put32(list,(uint32_t)members.size());for(const auto& m:members)putString(list,m);Bytes data;putString(data,std::string(list.begin(),list.end()));putString(p.body,std::string(data.begin(),data.end()));return encode(p);
++}
++std::string parseChatAddAck(const Packet& p){if(p.command!=ADD_CONTACT_ACK)throw std::runtime_error("expected add ack");size_t i=0;auto status=u32(p.body,i);u32(p.body,i);if(status||i==p.body.size())return {};auto room=str(p.body,i);return isChatAddress(room)?room:std::string();}
++std::string decodeAuthReason(const std::string& text,bool unicode){
++ try {
++  static const std::string alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  Bytes b; uint32_t bits=0;int count=0;bool padding=false;
++  for(char c:text){if(c==' '||c=='\r'||c=='\n'||c=='\t')continue;if(c=='='){padding=true;continue;}auto at=alphabet.find(c);if(padding||at==std::string::npos)return text;bits=(bits<<6)|uint32_t(at);count+=6;if(count>=8){count-=8;b.push_back(uint8_t(bits>>count));}}
++  size_t i=0;if(u32(b,i)!=2)return text;str(b,i);const auto reason=str(b,i);if(i!=b.size())return text;
++  return unicode?utf16leToUtf8(reason):mrimTextToUtf8(reason);
++ }catch(const std::exception&){return text;}
++}
+ IncomingMessage parseIncomingMessage(const Packet& p){if(p.command!=MESSAGE_ACK)throw std::runtime_error("expected MESSAGE_ACK");size_t i=0;IncomingMessage m;m.id=u32(p.body,i);m.flags=u32(p.body,i);m.sender=str(p.body,i);
+  std::string rawText=str(p.body,i);
+  m.rawTextBytes=rawText.size();
+  // MRIM v1.16 flag: some peers send UTF-16LE even if our own login uses CP1251.
+  // The Unicode message flag applies to the message body, not to sender or RTF.
+- m.text=(m.flags&0x00100000u)?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
++ m.text=((m.flags&0x00100000u) || (p.minor>=20 && isChatAddress(m.sender) && !(m.flags&0x00200000u)))?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
+  std::string rawRtf=str(p.body,i);
+  m.rawRtfBytes=rawRtf.size();
++ if(m.flags&8u){auto reason=decodeAuthReason(m.text,p.minor>=17 && !(m.flags&0x00200000u));if(reason==m.text && !rawRtf.empty()) {auto decoded=decodeAuthReason(rawRtf,p.minor>=17 && !(m.flags&0x00200000u));if(decoded!=rawRtf)reason=decoded;}m.text=reason;}
++ if((m.flags&MULTICHAT_FLAG) || (p.minor>=20 && isChatAddress(m.sender) && i<p.body.size())){m.chat=parseMultiChat(str(p.body,i));m.hasChat=true;}
+  return m;}
+ std::string parseLoginRejection(const Packet& p){if(p.command!=LOGIN_REJ)throw std::runtime_error("expected LOGIN_REJ");size_t i=0;return str(p.body,i);}
+ Bytes makeTextMessage(uint32_t seq,const std::string& recipient,const std::string& text, bool preferUtf16){
+@@ -155,7 +198,7 @@
+ }
+ 
+ namespace pmlmrim {
+-Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; put32(p.body,messageId); putString(p.body,sender); return encode(p); }
++Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender, bool standard) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; if(standard){p.minor=20;putString(p.body,sender);put32(p.body,messageId);}else{put32(p.body,messageId);putString(p.body,sender);}return encode(p); }
+ }
+ 
+ namespace pmlmrim {
+@@ -227,10 +270,10 @@
+   for(size_t k=0;k<mask.size();++k){
+    if(mask[k]=='u'){
+     const uint32_t value=u32(p.body,i);
+-    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==5)contact->status=value;}
++    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_session.h
+@@ -3,14 +3,23 @@
+ #include <string>
+ #include <map>
+ namespace pmlmrim {
+-struct RosterContact { std::string email, nickname; uint32_t status=0, flags=0, group=0; std::string xstatusUri, xstatusTitle, xstatusDescription; };
++struct RosterContact { std::string email, nickname; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
+ std::vector<RosterContact> parseRoster(const Packet&);
+ Bytes makeAddContact(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationGrant(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationRequest(uint32_t seq, const std::string& email, const std::string& reason);
+ struct HelloAck { uint32_t pingSeconds=0; };
+ struct StatusUpdate { uint32_t status=0; std::string email, xstatusUri, xstatusTitle, xstatusDescription, userAgent; };
+-struct IncomingMessage { uint32_t id=0, flags=0; std::string sender, text; size_t rawTextBytes=0, rawRtfBytes=0; };
++constexpr uint32_t MULTICHAT_FLAG=0x00400000u;
++enum MultiChatType : uint32_t { MC_MESSAGE=0, MC_GET_MEMBERS=1, MC_MEMBERS=2, MC_ADD_MEMBERS=3, MC_ATTACHED=4, MC_DETACHED=5, MC_DESTROYED=6, MC_INVITE=7 };
++bool isChatAddress(const std::string&);
++struct MultiChat { uint32_t type=0; std::string name, actor, owner; std::vector<std::string> members; };
++MultiChat parseMultiChat(const std::string&);
++std::string decodeAuthReason(const std::string&,bool unicode);
++Bytes makeChatMembersRequest(uint32_t, const std::string&);
++Bytes makeChatAttach(uint32_t, const std::string&, const std::string&, const std::vector<std::string>& = {});
++std::string parseChatAddAck(const Packet&);
++struct IncomingMessage { uint32_t id=0, flags=0; std::string sender, text; MultiChat chat; bool hasChat=false; size_t rawTextBytes=0, rawRtfBytes=0; };
+ HelloAck parseHelloAck(const Packet&);
+ StatusUpdate parseStatusUpdate(const Packet&);
+ IncomingMessage parseIncomingMessage(const Packet&);
+@@ -18,7 +27,7 @@
+ std::string mrimTextToUtf8(const std::string&);
+ std::string utf8ToMrimText(const std::string&);
+ std::string utf8ToMrimUnicode(const std::string&);
+-Bytes makeMessageReceived(uint32_t sequence, uint32_t messageId, const std::string& sender);
++Bytes makeMessageReceived(uint32_t sequence, uint32_t messageId, const std::string& sender, bool standard=false);
+ Bytes makeTextMessage(uint32_t sequence, const std::string& recipient, const std::string& utf8Text, bool preferUtf16 = true);
+ }
+ 
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.cpp
+@@ -25,14 +25,16 @@
+ }
+ Bytes makeHello(uint32_t seq, uint16_t minor) { Packet p; p.minor=minor; p.sequence=seq; p.command=HELLO; return encode(p); }
+ Bytes makeLogin(uint32_t seq, const std::string& email, const std::string& password, uint32_t status,
+- const std::string& uri, const std::string& title, const std::string& description) {
++ const std::string& uri, const std::string& title, const std::string& description, uint16_t minor) {
+  // MRIM 1.15 (MRA 5.0) requires LOGIN2 with X-status and capabilities.
+- Packet p; p.sequence=seq; p.command=LOGIN2;
++ Packet p; p.minor=minor; p.sequence=seq; p.command=LOGIN2;
+  putString(p.body,email); putString(p.body,password); put32(p.body,status);
+  putString(p.body,uri.empty() ? (status==AWAY ? "STATUS_AWAY" : "STATUS_ONLINE") : uri);
+  putString(p.body,title); putString(p.body,description);
+  put32(p.body,0x02DFu); // capabilities are UL in LOGIN2, unlike CHANGE_STATUS
+  putString(p.body,"client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
++ if(minor>=16)putString(p.body,"ru");
++ if(minor>=20){putString(p.body,"");putString(p.body,"");}
+  putString(p.body,"MRA 5.0 (build 2000);");
+  return encode(p);
+ }
+--- a/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/mrim_wire.h
+@@ -18,7 +18,7 @@
+ bool decodeOne(Bytes& incoming, Packet& out); // false = incomplete; retains buffer
+ Bytes makeHello(uint32_t sequence, uint16_t minor=15);
+ Bytes makeLogin(uint32_t sequence, const std::string& email, const std::string& password, uint32_t status=ONLINE,
+- const std::string& uri = {}, const std::string& title = {}, const std::string& description = {});
++ const std::string& uri = {}, const std::string& title = {}, const std::string& description = {}, uint16_t minor=15);
+ Bytes makeStatus(uint32_t sequence, uint32_t status);
+ Bytes makePing(uint32_t sequence);
+ // MRIM 1.20+ microblog; UTF-16LE, at most 160 UTF-16 code units.
+--- a/x64/0.96.7/protocols/PMLMRIM/src/options.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/options.cpp
+@@ -7,6 +7,7 @@
+ class CMrimAccountDlg : public CProtoDlgBase<CMrimProto> {
+  CCtrlEdit email, password, server, port, avatarServer, avatarPort;
+  CCtrlCombo messageEncoding;
++ CCtrlCheck enableConferences;
+  CMrimProto* m_account;
+ 
+ protected:
+@@ -15,6 +16,7 @@
+   messageEncoding.AddString(L"UTF-16LE (recommended)", 1);
+   messageEncoding.AddString(L"Windows-1251 (legacy)", 0);
+   // Ensure that a new account defaults to Unicode, but keep saved selection.
++  CheckDlgButton(GetHwnd(),IDC_ENABLE_CONFERENCES,m_account->getByte("EnableConferences",0)?BST_CHECKED:BST_UNCHECKED);
+   messageEncoding.SelectData(m_account->getByte("MessageEncoding", 1) == 0 ? 0 : 1);
+   return true;
+  }
+@@ -23,6 +25,7 @@
+   if (!CProtoDlgBase<CMrimProto>::OnApply()) return false;
+   const LPARAM mode = messageEncoding.GetCurData();
+   if (mode != 0 && mode != 1) return false;
++  m_account->setByte("EnableConferences",IsDlgButtonChecked(GetHwnd(),IDC_ENABLE_CONFERENCES)==BST_CHECKED?1:0);
+   m_account->setByte("MessageEncoding", static_cast<BYTE>(mode));
+   return true;
+  }
+@@ -32,7 +35,7 @@
+   email(this, IDC_EMAIL), password(this, IDC_PASSWORD),
+   server(this, IDC_SERVER), port(this, IDC_PORT),
+   avatarServer(this, IDC_AVATAR_SERVER), avatarPort(this, IDC_AVATAR_PORT),
+-  messageEncoding(this, IDC_MESSAGE_ENCODING), m_account(p) {
++  messageEncoding(this, IDC_MESSAGE_ENCODING), enableConferences(this, IDC_ENABLE_CONFERENCES), m_account(p) {
+   CreateLink(email, "Email", L"");
+   CreateLink(password, "Password", L"");
+   CreateLink(server, p->m_server);
+--- a/x64/0.96.7/protocols/PMLMRIM/src/proto.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/proto.cpp
+@@ -86,8 +86,18 @@
+  CreateProtoService(PS_GETAVATARINFO, &CMrimProto::OnGetAvatarInfo);
+  HookProtoEvent(ME_CLIST_PREBUILDSTATUSMENU, &CMrimProto::OnPreBuildStatusMenu);
+ }
+-CMrimProto::~CMrimProto(){Shutdown();g_mrimXAccounts.erase(std::remove(g_mrimXAccounts.begin(),g_mrimXAccounts.end(),this),g_mrimXAccounts.end());}
++CMrimProto::~CMrimProto(){Shutdown();if(m_hRetryAuthMenu)Menu_RemoveItem(m_hRetryAuthMenu);if(m_hCreateChatMenu)Menu_RemoveItem(m_hCreateChatMenu);if(m_hJoinChatMenu)Menu_RemoveItem(m_hJoinChatMenu);g_mrimXAccounts.erase(std::remove(g_mrimXAccounts.begin(),g_mrimXAccounts.end(),this),g_mrimXAccounts.end());}
+ void CMrimProto::OnModulesLoaded(){
++ GCREGISTER reg={};reg.pszModule=m_szModuleName;reg.ptszDispName=m_tszUserName;reg.iMaxText=4096;Chat_Register(&reg);
++ HookProtoEvent(ME_GC_EVENT,&CMrimProto::OnChatEvent);
++ CreateProtoService("/RetryAuth",&CMrimProto::OnRetryAuth);
++ CreateProtoService("/CreateChat",&CMrimProto::OnCreateChat);
++ CreateProtoService("/JoinChat",&CMrimProto::OnJoinChat);
++ HookProtoEvent(ME_CLIST_PREBUILDCONTACTMENU,&CMrimProto::OnPreBuildContactMenu);
++ if(!m_hRetryAuthMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Request authorization again");CMStringA service(FORMAT,"%s/RetryAuth",m_szModuleName);mi.pszService=service.GetBuffer();m_hRetryAuthMenu=Menu_AddContactMenuItem(&mi);}
++ if(!m_hCreateChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Create MRIM conference");CMStringA service(FORMAT,"%s/CreateChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hCreateChatMenu=Menu_AddContactMenuItem(&mi);}
++ if(!m_hJoinChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Join / refresh MRIM conference");CMStringA service(FORMAT,"%s/JoinChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hJoinChatMenu=Menu_AddContactMenuItem(&mi);}
++
+  setAllContactStatuses(ID_STATUS_OFFLINE);
+  HookProtoEvent(ME_USERINFO_INITIALISE,&CMrimProto::OnUserInfoInit);
+  EnsureXStatusMenu();
+@@ -98,6 +108,7 @@
+  // Repair contacts imported by older builds as temporary/hidden. Only touch
+  // contacts belonging to this protocol, not the user's other accounts.
+  for(auto& c:AccContacts()){
++  if(getByte(c,"ChatRoom",0))continue;
+   {
+    if(getMStringA(c,"Email").IsEmpty()){
+     CMStringA oldEmail=getMStringA(c,"e-mail");
+@@ -501,6 +512,7 @@
+  // An offline transition does not necessarily trigger USER_STATUS per buddy.
+  // Clear this protocol's extra icons explicitly on disconnect.
+  for (auto &c : AccContacts()) {
++  if(getByte(c,"ChatRoom",0))continue;
+   setByte(c, "XStatusActive", 0);
+   ApplyXStatusIcon(c);
+  }
+@@ -510,7 +522,7 @@
+ uint32_t CMrimProto::ToMrimStatus(int s){if(s==ID_STATUS_INVISIBLE)return pmlmrim::INVISIBLE;if(s==ID_STATUS_AWAY||s==ID_STATUS_NA||s==ID_STATUS_DND)return pmlmrim::AWAY;return pmlmrim::ONLINE;}
+ int CMrimProto::ToMirandaStatus(uint32_t s){if(s==pmlmrim::ONLINE || s==4u)return ID_STATUS_ONLINE;if(s==pmlmrim::AWAY)return ID_STATUS_AWAY;if(s==pmlmrim::INVISIBLE)return ID_STATUS_INVISIBLE;return ID_STATUS_OFFLINE;}
+ INT_PTR CMrimProto::GetCaps(int t,MCONTACT){switch(t){case PFLAGNUM_1:return PF1_IM|PF1_FILE|PF1_AUTHREQ|PF1_BASICSEARCH|PF1_SEARCHBYEMAIL|PF1_ADDSEARCHRES|PF1_USERIDISEMAIL;case PFLAGNUM_2:return PF2_ONLINE|PF2_SHORTAWAY|PF2_LONGAWAY|PF2_INVISIBLE;case PFLAGNUM_3:return PF2_SHORTAWAY|PF2_LONGAWAY;case PFLAGNUM_4:return PF4_AVATARS;case PFLAG_UNIQUEIDTEXT:return (INT_PTR)TranslateT("Email");case PFLAG_MAXLENOFMESSAGE:return 4096;}return 0;}
+-MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email))return c;return 0;}
++MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!getByte(c,"ChatRoom",0) && (!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email)))return c;return 0;}
+ MCONTACT CMrimProto::EnsureContact(const char* email){MCONTACT c=FindContact(email);if(c){
+   // A previously created temporary/hidden contact becomes a normal roster contact.
+   Contact::PutOnList(c);Contact::Hide(c,false);
+@@ -738,3 +750,91 @@
+  GetInfo(*contact,0);
+ }
+ 
++
++// Chat contacts are owned by Miranda's chat subsystem, not by the buddy importer.
++static void MrimChatEvent(SESSION_INFO* si,int type,const std::string& actor,const std::string& text,const std::string& own,bool log=true)
++{
++ if(!si)return;
++ auto uid=ptrW(mir_utf8decodeW(actor.c_str()));
++ auto message=ptrW(mir_utf8decodeW(text.c_str()));
++ GCEVENT e={};e.si=si;e.iType=type;e.pszUID.w=uid.get();e.pszNick.w=uid.get();e.pszText.w=message.get();
++ e.pszStatus.w=TranslateT("Members");e.bIsMe=!actor.empty()&&!mir_strcmpi(actor.c_str(),own.c_str());
++ e.dwFlags=log?GCEF_ADDTOLOG:GCEF_SILENT;e.time=(uint32_t)time(nullptr);Chat_Event(&e);
++}
++SESSION_INFO* CMrimProto::EnsureChat(const std::string& room,const std::string& title,bool request)
++{
++ if(!m_chatEnabled||!pmlmrim::isChatAddress(room))return nullptr;
++ auto id=ptrW(mir_utf8decodeW(room.c_str()));
++ auto name=ptrW(mir_utf8decodeW((title.empty()?room:title).c_str()));
++ auto si=Chat_Find(id.get(),m_szModuleName);
++ bool refresh=!si || si->wStatus==ID_STATUS_OFFLINE;
++ if(!si){si=Chat_NewSession(GCW_CHATROOM,m_szModuleName,id.get(),name.get());if(!si)return nullptr;Chat_AddGroup(si,TranslateT("Members"));Chat_Control(si,SESSION_INITDONE);}
++ else if(!title.empty())Chat_ChangeSessionName(si,name.get());
++ Chat_Control(si,SESSION_ONLINE);
++ if(refresh && request)SendPacket(pmlmrim::makeChatMembersRequest(++m_seq,room));
++ return si;
++}
++void CMrimProto::HandleChat(const pmlmrim::IncomingMessage& m)
++{
++ const auto& c=m.chat;auto si=EnsureChat(m.sender,c.name, !m.hasChat || (c.type!=pmlmrim::MC_MEMBERS && c.type!=pmlmrim::MC_INVITE && c.type!=pmlmrim::MC_DESTROYED && c.type!=pmlmrim::MC_DETACHED));if(!si)return;
++ const std::string own=getMStringA("Email").c_str();
++ auto member=[&](const std::string& who,bool add,bool log){if(who.empty())return;auto uid=ptrW(mir_utf8decodeW(who.c_str()));bool exists=false;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())if(!mir_wstrcmpi(u->pszUID,uid.get())){exists=true;break;}}if(add!=exists)MrimChatEvent(si,add?GC_EVENT_JOIN:GC_EVENT_PART,who,"",own,log);};
++ if(!m.hasChat){if(!m.text.empty())MrimChatEvent(si,GC_EVENT_MESSAGE,m.sender,m.text,own);return;}
++ switch(c.type){
++ case pmlmrim::MC_MESSAGE:
++  if(!c.actor.empty()&&!m.text.empty()&&mir_strcmpi(c.actor.c_str(),own.c_str())){member(c.actor,true,false);MrimChatEvent(si,GC_EVENT_MESSAGE,c.actor,m.text,own);}break;
++ case pmlmrim::MC_MEMBERS:{
++  std::vector<std::string> old;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())old.push_back(T2Utf(u->pszUID).get());}
++  for(const auto& who:old){bool found=false;for(const auto& now:c.members)if(!mir_strcmpi(who.c_str(),now.c_str())){found=true;break;}if(!found)member(who,false,false);}
++  for(const auto& who:c.members)member(who,true,false);break;}
++ case pmlmrim::MC_ADD_MEMBERS:for(const auto& who:c.members)member(who,true,true);break;
++ case pmlmrim::MC_ATTACHED:member(c.actor,true,true);break;
++ case pmlmrim::MC_DETACHED:member(c.actor,false,true);if(!mir_strcmpi(c.actor.c_str(),own.c_str()))Chat_Control(si,SESSION_OFFLINE);break;
++ case pmlmrim::MC_DESTROYED:Chat_Control(si,SESSION_OFFLINE);break;
++ case pmlmrim::MC_INVITE:member(c.actor,true,false);Chat_Control(si,SESSION_OFFLINE);Chat_SetStatusbarText(si,TranslateT("Invitation received. Use Join / refresh MRIM conference in the contact menu."));Chat_Control(si,WINDOW_VISIBLE);break;
++ default:break;
++ }
++}
++int __cdecl CMrimProto::OnChatEvent(WPARAM,LPARAM lp)
++{
++ auto e=(GCHOOK*)lp;if(!e||!e->si||mir_strcmp(e->si->pszModule,m_szModuleName)||!m_chatEnabled||!m_online)return 0;
++ const std::string room=T2Utf(e->si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 0;
++ if(e->iType==GC_USER_MESSAGE && e->si->wStatus!=ID_STATUS_OFFLINE && e->ptszText && *e->ptszText){
++  try{const std::string text=T2Utf(e->ptszText).get();auto packet=pmlmrim::makeTextMessage(++m_seq,room,text,getByte("MessageEncoding",1)!=0);packet[4]=20;
++   if(SendPacket(packet)){const std::string own=getMStringA("Email").c_str();MrimChatEvent(e->si,GC_EVENT_MESSAGE,own,text,own);}
++   else Chat_SetStatusbarText(e->si,TranslateT("Network send failed"));
++  }catch(...){Chat_SetStatusbarText(e->si,TranslateT("Message encoding failed"));}
++ }
++ return 0;
++}
++int __cdecl CMrimProto::OnPreBuildContactMenu(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;bool buddy=c&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&!getByte(c,"ChatRoom",0)&&!pmlmrim::isChatAddress(getMStringA(c,"Email").c_str());
++ if(m_hRetryAuthMenu)Menu_ShowItem(m_hRetryAuthMenu,buddy&&m_online&&getByte(c,"Auth",0));
++ if(m_hCreateChatMenu)Menu_ShowItem(m_hCreateChatMenu,buddy&&m_online&&m_chatEnabled);
++ if(m_hJoinChatMenu)Menu_ShowItem(m_hJoinChatMenu,c&&m_online&&m_chatEnabled&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&getByte(c,"ChatRoom",0));
++ return 0;
++}
++INT_PTR __cdecl CMrimProto::OnRetryAuth(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0)||!getByte(c,"Auth",0))return 1;
++ return AuthRequest(c,TranslateT("Please authorize me"));
++}
++INT_PTR __cdecl CMrimProto::OnCreateChat(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0))return 1;
++ const std::string peer=getMStringA(c,"Email").c_str();if(peer.empty()||pmlmrim::isChatAddress(peer))return 1;
++ const std::string title=std::string("Conference: ")+peer;const uint32_t seq=++m_seq;
++ try{auto packet=pmlmrim::makeChatAttach(seq,"",title,{peer});{mir_cslock l(m_csPending);m_chatCreates[seq]=title;}if(SendPacket(packet))return 0;}catch(...){}
++ {mir_cslock l(m_csPending);m_chatCreates.erase(seq);}return 1;
++}
++
++INT_PTR __cdecl CMrimProto::OnJoinChat(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||!getByte(c,"ChatRoom",0))return 1;
++ auto si=Chat_Find(c,m_szModuleName);if(!si)return 1;const std::string room=T2Utf(si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 1;
++ const uint32_t seq=++m_seq;
++ try{if(si->wStatus!=ID_STATUS_OFFLINE)return SendPacket(pmlmrim::makeChatMembersRequest(seq,room))?0:1;
++  auto packet=pmlmrim::makeChatAttach(seq,room,T2Utf(si->ptszName).get());{mir_cslock l(m_csPending);m_chatJoins[seq]=room;}if(SendPacket(packet))return 0;
++ }catch(...){} {mir_cslock l(m_csPending);m_chatJoins.erase(seq);}return 1;
++}
+--- a/x64/0.96.7/protocols/PMLMRIM/src/proto.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/proto.h
+@@ -49,6 +49,16 @@
+  struct PendingSearch { HANDLE handle; std::wstring email; DWORD started; };
+  std::map<uint32_t, PendingSearch> m_pendingSearches;
+ 
++ bool m_chatEnabled=false; // fixed at connection start
++ HGENMENU m_hRetryAuthMenu=nullptr, m_hCreateChatMenu=nullptr, m_hJoinChatMenu=nullptr;
++ SESSION_INFO* EnsureChat(const std::string&,const std::string& = {},bool request=true);
++ void HandleChat(const pmlmrim::IncomingMessage&);
++ int __cdecl OnChatEvent(WPARAM,LPARAM);
++ int __cdecl OnPreBuildContactMenu(WPARAM,LPARAM);
++ INT_PTR __cdecl OnRetryAuth(WPARAM,LPARAM);
++ INT_PTR __cdecl OnCreateChat(WPARAM,LPARAM);
++ INT_PTR __cdecl OnJoinChat(WPARAM,LPARAM);
++ std::map<uint32_t,std::string> m_chatCreates, m_chatJoins;
+  HGENMENU m_hXStatusMenu = nullptr;
+  HGENMENU m_hMicroblogMenu = nullptr;
+  INT_PTR __cdecl OnPublishMicroblog(WPARAM, LPARAM);
+--- a/x64/0.96.7/protocols/PMLMRIM/src/resource.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/resource.h
+@@ -13,3 +13,5 @@
+ #define IDC_AVATAR_PORT 117
+ 
+ #define IDC_MESSAGE_ENCODING 118
++
++#define IDC_ENABLE_CONFERENCES 119
+--- a/x64/0.96.7/protocols/PMLMRIM/src/server.cpp
++++ b/x64/0.96.7/protocols/PMLMRIM/src/server.cpp
+@@ -55,13 +55,15 @@
+   extended ? 4u : ToMrimStatus(m_iDesiredStatus),
+   extended ? uri.c_str() : "",
+   extended ? pmlmrim::utf8ToMrimText(title.c_str()) : std::string(),
+-  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string()));return;}
++  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string(),m_chatEnabled?20:15));return;}
+  if(p.command==pmlmrim::LOGIN_ACK){m_online=true;int old=m_iStatus;m_iStatus=m_iDesiredStatus;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return;}
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+   auto contacts=pmlmrim::parseRoster(p);unsigned count=0;debugLogA("MRIM roster: parsed=%u body=%u command=0x%04X",(unsigned)contacts.size(),(unsigned)p.body.size(),p.command);
+   for(const auto& entry:contacts){
++   if(m_chatEnabled && pmlmrim::isChatAddress(entry.email)){if(!(entry.flags&1u))EnsureChat(entry.email,entry.nickname);continue;}
+    MCONTACT c=EnsureContact(entry.email.c_str());if(!c)continue;
++   if(entry.hasServerFlags)setByte(c,"Auth",(entry.serverFlags&1u)?1:0);
+    // Server roster contacts are permanent; older versions created hidden/temporary contacts.
+    Contact::PutOnList(c);
+    Contact::Hide(c,false);
+@@ -176,9 +178,14 @@
+   ProtoBroadcastAsync(c,ACKTYPE_GETINFO,ACKRESULT_SUCCESS,(HANDLE)1,0);
+   return;
+  }
+- if(p.command==pmlmrim::ADD_CONTACT_ACK){debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
++ if(p.command==pmlmrim::ADD_CONTACT_ACK){
++  std::string title,join;{mir_cslock l(m_csPending);auto it=m_chatCreates.find(p.sequence);if(it!=m_chatCreates.end()){title=it->second;m_chatCreates.erase(it);}auto j=m_chatJoins.find(p.sequence);if(j!=m_chatJoins.end()){join=j->second;m_chatJoins.erase(j);}}
++  if(!join.empty()&&p.body.size()>=8&&p.body[0]==0&&p.body[1]==0&&p.body[2]==0&&p.body[3]==0){EnsureChat(join);}
++  if(!title.empty()){auto room=pmlmrim::parseChatAddAck(p);if(!room.empty())EnsureChat(room,title);else debugLogA("MRIM conference creation rejected seq=%u",p.sequence);}
++  debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
+  if(p.command==pmlmrim::USER_STATUS){
+   const auto s=pmlmrim::parseStatusUpdate(p);
++  if(m_chatEnabled && pmlmrim::isChatAddress(s.email))return;
+   auto c=EnsureContact(s.email.c_str());
+   if(c){
+    setWord(c,"Status",ToMirandaStatus(s.status));
+@@ -253,6 +260,10 @@
+  }
+  if(p.command==pmlmrim::MESSAGE_ACK){
+   auto m=pmlmrim::parseIncomingMessage(p);
++  if(m.hasChat || (m_chatEnabled && pmlmrim::isChatAddress(m.sender))){
++   if(m_chatEnabled && pmlmrim::isChatAddress(m.sender))HandleChat(m);
++   if(!(m.flags&4u))SendPacket(pmlmrim::makeMessageReceived(++m_seq,m.id,m.sender,p.minor>=20));return;
++  }
+   debugLogA("MRIM incoming: id=%u flags=0x%08X sender=%s textBytes=%u rtfBytes=%u utf8Bytes=%u",m.id,m.flags,m.sender.c_str(),(unsigned)m.rawTextBytes,(unsigned)m.rawRtfBytes,(unsigned)m.text.size());
+   // MRIM NOTIFY (0x400) is typing activity, never a chat message.
+   if(m.flags&0x400u){
+@@ -314,6 +325,7 @@
+  }
+ }
+ void CMrimProto::ServerThread(void*){
++ m_chatEnabled=getByte("EnableConferences",0)!=0;
+  T2Utf host(m_server);int port=m_port;if(port<1||port>65535)port=2041;
+  // Native MRIM port is normally 2041; port 2042 is a text redirector,
+  // NOT an MRIM socket. The redirector sends "host:port\n" then closes.
+@@ -352,7 +364,7 @@
+  else{
+  {mir_cslock l(m_csSend);m_hConn=conn;}
+  try{
+- SendPacket(pmlmrim::makeHello(++m_seq));
++ SendPacket(pmlmrim::makeHello(++m_seq,m_chatEnabled?20:15));
+  pmlmrim::Bytes pending;time_t lastPing=time(nullptr);
+  while(!m_stop){
+  NETLIBSELECT sel={};sel.dwTimeout=1000;sel.hReadConns[0]=conn;
+@@ -392,12 +404,12 @@
+   { mir_cslock lock(m_csPending);
+     for (const auto& item : m_pendingSearches) interrupted.push_back(item.second.handle);
+     m_pendingSearches.clear();
+-    m_pendingProfiles.clear();
++    m_pendingProfiles.clear();m_chatCreates.clear();m_chatJoins.clear();
+   }
+   for (HANDLE handle : interrupted)
+    ProtoBroadcastAck(0,ACKTYPE_SEARCH,ACKRESULT_FAILED,handle,0);
+  }
+- m_online=false;int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
+- for (auto &c : AccContacts()) { setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
++ m_online=false;Chat_Control(m_szModuleName,SESSION_OFFLINE);int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
++ for (auto &c : AccContacts()) { if(getByte(c,"ChatRoom",0))continue;setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
+  if(old!=ID_STATUS_OFFLINE)ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);
+ }
+--- a/x64/0.96.7/protocols/PMLMRIM/src/stdafx.h
++++ b/x64/0.96.7/protocols/PMLMRIM/src/stdafx.h
+@@ -19,6 +19,8 @@
+ #include <m_avatars.h>
+ #include <m_skin.h>
+ #include <m_utils.h>
++#include <m_chat.h>
++#include <m_chat_int.h>
+ #include "resource.h"
+ #include "version.h"
+ #include "mrim_wire.h"
+--- /dev/null
++++ b/x64/0.96.7/protocols/PMLMRIM/tests/chat_codec_test.cpp
+@@ -0,0 +1,17 @@
++#include "mrim_session.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static std::string raw(const Bytes& b){return std::string(b.begin(),b.end());}
++int main(){
++ assert(isChatAddress("123@CHAT.AGENT"));assert(!isChatAddress("@chat.agent"));assert(!isChatAddress("x@chat.agent.example"));
++ Bytes b;put32(b,MC_MEMBERS);putString(b,std::string("\x22\x04\x35\x04\x41\x04\x42\x04",8));Bytes list;put32(list,2);putString(list,"a@example.org");putString(list,"b@example.org");putString(b,raw(list));putString(b,"a@example.org");auto c=parseMultiChat(raw(b));assert(c.name==u8"Тест"&&c.members.size()==2&&c.owner=="a@example.org");
++ b.resize(12);bool bad=false;try{parseMultiChat(raw(b));}catch(...){bad=true;}assert(bad);
++ Packet p;auto msg=makeChatMembersRequest(5,"123@chat.agent");assert(decodeOne(msg,p)&&p.minor==20&&p.command==MESSAGE&&p.body[2]==0x40&&p.body.back()==0);
++ Packet in;in.command=MESSAGE_ACK;in.minor=20;put32(in.body,1);put32(in.body,MULTICHAT_FLAG|0x00100000);putString(in.body,"123@chat.agent");putString(in.body,std::string("h\0i\0",4));putString(in.body,"");Bytes d;put32(d,MC_MESSAGE);putString(d,std::string("R\0",2));putString(d,"a@example.org");putString(in.body,raw(d));auto m=parseIncomingMessage(in);assert(m.hasChat&&m.text=="hi"&&m.chat.actor=="a@example.org");
++ auto login=makeLogin(1,"a@example.org","password");assert(decodeOne(login,p)&&p.minor==15);login=makeLogin(1,"a@example.org","password",ONLINE,"","","",20);assert(decodeOne(login,p)&&p.minor==20);
++ auto create=makeChatAttach(2,"","Test",{"a@example.org"});assert(decodeOne(create,p)&&p.command==ADD_CONTACT&&p.minor==20);
++ assert(decodeAuthReason("AgAAAAEAAABhBAAAAGgAaQA=",true)=="hi");assert(decodeAuthReason("Please authorize me",true)=="Please authorize me");
++ Packet roster;roster.command=CONTACT_LIST2;put32(roster.body,0);put32(roster.body,0);putString(roster.body,"us");putString(roster.body,"uussuus");put32(roster.body,0);put32(roster.body,0);putString(roster.body,"x@example.org");putString(roster.body,"X");put32(roster.body,1);put32(roster.body,1);putString(roster.body,"");auto r=parseRoster(roster);assert(r.size()==1&&r[0].hasServerFlags&&r[0].serverFlags==1);
++ std::cout<<"MRIM chat, roster and authorization codec tests passed\n";
++}
+--- a/x64/0.96.8/protocols/PMLMRIM/res/resource.rc
++++ b/x64/0.96.8/protocols/PMLMRIM/res/resource.rc
+@@ -21,6 +21,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
++ CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDD_OPTIONS DIALOGEX 0,0,190,158
+ STYLE DS_SETFONT | DS_FIXEDSYS | WS_CHILD
+@@ -41,6 +42,7 @@
+  EDITTEXT IDC_AVATAR_PORT,66,106,50,13,ES_AUTOHSCROLL | ES_NUMBER
+  LTEXT "Message encoding:",IDC_STATIC,5,129,72,10
+  COMBOBOX IDC_MESSAGE_ENCODING,80,126,104,95,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
++ CONTROL "Conferences (MRIM 1.20)",IDC_ENABLE_CONFERENCES,"Button",BS_AUTOCHECKBOX | WS_TABSTOP,6,142,178,12
+ END
+ IDI_PMLMRIM ICON "pmlmrim.ico"
+ 
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.cpp
+@@ -122,14 +122,57 @@
+  if(s.email.find('@')==std::string::npos)throw std::runtime_error("invalid presence address");
+  return s;
+ }
++bool isChatAddress(const std::string& address) {
++ const std::string suffix="@chat.agent";
++ if(address.size()<=suffix.size()) return false;
++ for(size_t j=0;j<suffix.size();++j){unsigned char c=address[address.size()-suffix.size()+j]; if(c>='A'&&c<='Z')c+=32; if(c!=suffix[j])return false;}
++ return address.find('@')==address.size()-suffix.size();
++}
++MultiChat parseMultiChat(const std::string& raw) {
++ Bytes b(raw.begin(),raw.end()); size_t i=0; MultiChat c; c.type=u32(b,i);
++ const auto name=str(b,i); c.name=utf16leToUtf8(name);
++ auto members=[&](){const auto list=str(b,i);Bytes buf(list.begin(),list.end());size_t j=0;const auto n=u32(buf,j);if(n>10000||n>(buf.size()-j)/4)throw std::runtime_error("invalid multichat member count");for(uint32_t k=0;k<n;++k)c.members.push_back(str(buf,j));if(j!=buf.size())throw std::runtime_error("trailing multichat member data");};
++ switch(c.type){
++ case MC_MESSAGE: case MC_ATTACHED: case MC_DETACHED: case MC_INVITE: c.actor=str(b,i);break;
++ case MC_MEMBERS: members(); if(i<b.size())c.owner=str(b,i);break;
++ case MC_ADD_MEMBERS: c.actor=str(b,i);members();break;
++ case MC_DESTROYED: break;
++ default: break; // Future control types never become private messages.
++ }
++ return c;
++}
++Bytes makeChatMembersRequest(uint32_t seq,const std::string& room){
++ if(!isChatAddress(room))throw std::runtime_error("invalid chat address");
++ Packet p;p.minor=20;p.sequence=seq;p.command=MESSAGE;put32(p.body,MULTICHAT_FLAG);putString(p.body,room);putString(p.body,"");putString(p.body,"");
++ Bytes data;put32(data,MC_GET_MEMBERS);putString(p.body,std::string(data.begin(),data.end()));return encode(p);
++}
++Bytes makeChatAttach(uint32_t seq,const std::string& room,const std::string& title,const std::vector<std::string>& members){
++ if(!room.empty()&&!isChatAddress(room))throw std::runtime_error("invalid chat address");
++ if(members.size()>10000)throw std::runtime_error("too many members");
++ Packet p;p.minor=20;p.sequence=seq;p.command=ADD_CONTACT;
++ put32(p.body,0x280u);put32(p.body,0);putString(p.body,room);putString(p.body,utf8ToUtf16le(title));putString(p.body,"");putString(p.body,"");put32(p.body,room.empty()?0:2);
++ Bytes list;put32(list,(uint32_t)members.size());for(const auto& m:members)putString(list,m);Bytes data;putString(data,std::string(list.begin(),list.end()));putString(p.body,std::string(data.begin(),data.end()));return encode(p);
++}
++std::string parseChatAddAck(const Packet& p){if(p.command!=ADD_CONTACT_ACK)throw std::runtime_error("expected add ack");size_t i=0;auto status=u32(p.body,i);u32(p.body,i);if(status||i==p.body.size())return {};auto room=str(p.body,i);return isChatAddress(room)?room:std::string();}
++std::string decodeAuthReason(const std::string& text,bool unicode){
++ try {
++  static const std::string alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  Bytes b; uint32_t bits=0;int count=0;bool padding=false;
++  for(char c:text){if(c==' '||c=='\r'||c=='\n'||c=='\t')continue;if(c=='='){padding=true;continue;}auto at=alphabet.find(c);if(padding||at==std::string::npos)return text;bits=(bits<<6)|uint32_t(at);count+=6;if(count>=8){count-=8;b.push_back(uint8_t(bits>>count));}}
++  size_t i=0;if(u32(b,i)!=2)return text;str(b,i);const auto reason=str(b,i);if(i!=b.size())return text;
++  return unicode?utf16leToUtf8(reason):mrimTextToUtf8(reason);
++ }catch(const std::exception&){return text;}
++}
+ IncomingMessage parseIncomingMessage(const Packet& p){if(p.command!=MESSAGE_ACK)throw std::runtime_error("expected MESSAGE_ACK");size_t i=0;IncomingMessage m;m.id=u32(p.body,i);m.flags=u32(p.body,i);m.sender=str(p.body,i);
+  std::string rawText=str(p.body,i);
+  m.rawTextBytes=rawText.size();
+  // MRIM v1.16 flag: some peers send UTF-16LE even if our own login uses CP1251.
+  // The Unicode message flag applies to the message body, not to sender or RTF.
+- m.text=(m.flags&0x00100000u)?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
++ m.text=((m.flags&0x00100000u) || (p.minor>=20 && isChatAddress(m.sender) && !(m.flags&0x00200000u)))?utf16leToUtf8(rawText):mrimTextToUtf8(rawText);
+  std::string rawRtf=str(p.body,i);
+  m.rawRtfBytes=rawRtf.size();
++ if(m.flags&8u){auto reason=decodeAuthReason(m.text,p.minor>=17 && !(m.flags&0x00200000u));if(reason==m.text && !rawRtf.empty()) {auto decoded=decodeAuthReason(rawRtf,p.minor>=17 && !(m.flags&0x00200000u));if(decoded!=rawRtf)reason=decoded;}m.text=reason;}
++ if((m.flags&MULTICHAT_FLAG) || (p.minor>=20 && isChatAddress(m.sender) && i<p.body.size())){m.chat=parseMultiChat(str(p.body,i));m.hasChat=true;}
+  return m;}
+ std::string parseLoginRejection(const Packet& p){if(p.command!=LOGIN_REJ)throw std::runtime_error("expected LOGIN_REJ");size_t i=0;return str(p.body,i);}
+ Bytes makeTextMessage(uint32_t seq,const std::string& recipient,const std::string& text, bool preferUtf16){
+@@ -155,7 +198,7 @@
+ }
+ 
+ namespace pmlmrim {
+-Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; put32(p.body,messageId); putString(p.body,sender); return encode(p); }
++Bytes makeMessageReceived(uint32_t seq, uint32_t messageId, const std::string& sender, bool standard) { Packet p; p.sequence=seq; p.command=MESSAGE_RECV; if(standard){p.minor=20;putString(p.body,sender);put32(p.body,messageId);}else{put32(p.body,messageId);putString(p.body,sender);}return encode(p); }
+ }
+ 
+ namespace pmlmrim {
+@@ -227,10 +270,10 @@
+   for(size_t k=0;k<mask.size();++k){
+    if(mask[k]=='u'){
+     const uint32_t value=u32(p.body,i);
+-    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==5)contact->status=value;}
++    if(contact){if(k==0)contact->flags=value;else if(k==1)contact->group=value;else if(k==4){contact->serverFlags=value;contact->hasServerFlags=true;}else if(k==5)contact->status=value;}
+    }else if(mask[k]=='s'){
+     const std::string value=str(p.body,i);
+-    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
++    if(contact){if(k==2)contact->email=mrimTextToUtf8(value);else if(k==3)contact->nickname=(p.minor>=20 && (contact->flags&0x200u))?utf16leToUtf8(value):mrimTextToUtf8(value);else if(k==7)contact->xstatusUri=value;else if(k==8)contact->xstatusTitle=mrimTextToUtf8(value);else if(k==9)contact->xstatusDescription=mrimTextToUtf8(value);}
+    }else throw std::runtime_error("unsupported MRIM roster mask character");
+   }
+  };
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_session.h
+@@ -3,14 +3,23 @@
+ #include <string>
+ #include <map>
+ namespace pmlmrim {
+-struct RosterContact { std::string email, nickname; uint32_t status=0, flags=0, group=0; std::string xstatusUri, xstatusTitle, xstatusDescription; };
++struct RosterContact { std::string email, nickname; uint32_t status=0, flags=0, group=0, serverFlags=0; bool hasServerFlags=false; std::string xstatusUri, xstatusTitle, xstatusDescription; };
+ std::vector<RosterContact> parseRoster(const Packet&);
+ Bytes makeAddContact(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationGrant(uint32_t seq, const std::string& email);
+ Bytes makeAuthorizationRequest(uint32_t seq, const std::string& email, const std::string& reason);
+ struct HelloAck { uint32_t pingSeconds=0; };
+ struct StatusUpdate { uint32_t status=0; std::string email, xstatusUri, xstatusTitle, xstatusDescription, userAgent; };
+-struct IncomingMessage { uint32_t id=0, flags=0; std::string sender, text; size_t rawTextBytes=0, rawRtfBytes=0; };
++constexpr uint32_t MULTICHAT_FLAG=0x00400000u;
++enum MultiChatType : uint32_t { MC_MESSAGE=0, MC_GET_MEMBERS=1, MC_MEMBERS=2, MC_ADD_MEMBERS=3, MC_ATTACHED=4, MC_DETACHED=5, MC_DESTROYED=6, MC_INVITE=7 };
++bool isChatAddress(const std::string&);
++struct MultiChat { uint32_t type=0; std::string name, actor, owner; std::vector<std::string> members; };
++MultiChat parseMultiChat(const std::string&);
++std::string decodeAuthReason(const std::string&,bool unicode);
++Bytes makeChatMembersRequest(uint32_t, const std::string&);
++Bytes makeChatAttach(uint32_t, const std::string&, const std::string&, const std::vector<std::string>& = {});
++std::string parseChatAddAck(const Packet&);
++struct IncomingMessage { uint32_t id=0, flags=0; std::string sender, text; MultiChat chat; bool hasChat=false; size_t rawTextBytes=0, rawRtfBytes=0; };
+ HelloAck parseHelloAck(const Packet&);
+ StatusUpdate parseStatusUpdate(const Packet&);
+ IncomingMessage parseIncomingMessage(const Packet&);
+@@ -18,7 +27,7 @@
+ std::string mrimTextToUtf8(const std::string&);
+ std::string utf8ToMrimText(const std::string&);
+ std::string utf8ToMrimUnicode(const std::string&);
+-Bytes makeMessageReceived(uint32_t sequence, uint32_t messageId, const std::string& sender);
++Bytes makeMessageReceived(uint32_t sequence, uint32_t messageId, const std::string& sender, bool standard=false);
+ Bytes makeTextMessage(uint32_t sequence, const std::string& recipient, const std::string& utf8Text, bool preferUtf16 = true);
+ }
+ 
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.cpp
+@@ -25,14 +25,16 @@
+ }
+ Bytes makeHello(uint32_t seq, uint16_t minor) { Packet p; p.minor=minor; p.sequence=seq; p.command=HELLO; return encode(p); }
+ Bytes makeLogin(uint32_t seq, const std::string& email, const std::string& password, uint32_t status,
+- const std::string& uri, const std::string& title, const std::string& description) {
++ const std::string& uri, const std::string& title, const std::string& description, uint16_t minor) {
+  // MRIM 1.15 (MRA 5.0) requires LOGIN2 with X-status and capabilities.
+- Packet p; p.sequence=seq; p.command=LOGIN2;
++ Packet p; p.minor=minor; p.sequence=seq; p.command=LOGIN2;
+  putString(p.body,email); putString(p.body,password); put32(p.body,status);
+  putString(p.body,uri.empty() ? (status==AWAY ? "STATUS_AWAY" : "STATUS_ONLINE") : uri);
+  putString(p.body,title); putString(p.body,description);
+  put32(p.body,0x02DFu); // capabilities are UL in LOGIN2, unlike CHANGE_STATUS
+  putString(p.body,"client=\"pmlmrim\" version=\"5.0\" build=\"2000\"");
++ if(minor>=16)putString(p.body,"ru");
++ if(minor>=20){putString(p.body,"");putString(p.body,"");}
+  putString(p.body,"MRA 5.0 (build 2000);");
+  return encode(p);
+ }
+--- a/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/mrim_wire.h
+@@ -18,7 +18,7 @@
+ bool decodeOne(Bytes& incoming, Packet& out); // false = incomplete; retains buffer
+ Bytes makeHello(uint32_t sequence, uint16_t minor=15);
+ Bytes makeLogin(uint32_t sequence, const std::string& email, const std::string& password, uint32_t status=ONLINE,
+- const std::string& uri = {}, const std::string& title = {}, const std::string& description = {});
++ const std::string& uri = {}, const std::string& title = {}, const std::string& description = {}, uint16_t minor=15);
+ Bytes makeStatus(uint32_t sequence, uint32_t status);
+ Bytes makePing(uint32_t sequence);
+ }
+--- a/x64/0.96.8/protocols/PMLMRIM/src/options.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/options.cpp
+@@ -7,6 +7,7 @@
+ class CMrimAccountDlg : public CProtoDlgBase<CMrimProto> {
+  CCtrlEdit email, password, server, port, avatarServer, avatarPort;
+  CCtrlCombo messageEncoding;
++ CCtrlCheck enableConferences;
+  CMrimProto* m_account;
+ 
+ protected:
+@@ -15,6 +16,7 @@
+   messageEncoding.AddString(L"UTF-16LE (recommended)", 1);
+   messageEncoding.AddString(L"Windows-1251 (legacy)", 0);
+   // Ensure that a new account defaults to Unicode, but keep saved selection.
++  CheckDlgButton(GetHwnd(),IDC_ENABLE_CONFERENCES,m_account->getByte("EnableConferences",0)?BST_CHECKED:BST_UNCHECKED);
+   messageEncoding.SelectData(m_account->getByte("MessageEncoding", 1) == 0 ? 0 : 1);
+   return true;
+  }
+@@ -23,6 +25,7 @@
+   if (!CProtoDlgBase<CMrimProto>::OnApply()) return false;
+   const LPARAM mode = messageEncoding.GetCurData();
+   if (mode != 0 && mode != 1) return false;
++  m_account->setByte("EnableConferences",IsDlgButtonChecked(GetHwnd(),IDC_ENABLE_CONFERENCES)==BST_CHECKED?1:0);
+   m_account->setByte("MessageEncoding", static_cast<BYTE>(mode));
+   return true;
+  }
+@@ -32,7 +35,7 @@
+   email(this, IDC_EMAIL), password(this, IDC_PASSWORD),
+   server(this, IDC_SERVER), port(this, IDC_PORT),
+   avatarServer(this, IDC_AVATAR_SERVER), avatarPort(this, IDC_AVATAR_PORT),
+-  messageEncoding(this, IDC_MESSAGE_ENCODING), m_account(p) {
++  messageEncoding(this, IDC_MESSAGE_ENCODING), enableConferences(this, IDC_ENABLE_CONFERENCES), m_account(p) {
+   CreateLink(email, "Email", L"");
+   CreateLink(password, "Password", L"");
+   CreateLink(server, p->m_server);
+--- a/x64/0.96.8/protocols/PMLMRIM/src/proto.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/proto.cpp
+@@ -84,8 +84,18 @@
+  CreateProtoService(PS_GETAVATARINFO, &CMrimProto::OnGetAvatarInfo);
+  HookProtoEvent(ME_CLIST_PREBUILDSTATUSMENU, &CMrimProto::OnPreBuildStatusMenu);
+ }
+-CMrimProto::~CMrimProto(){Shutdown();g_mrimXAccounts.erase(std::remove(g_mrimXAccounts.begin(),g_mrimXAccounts.end(),this),g_mrimXAccounts.end());}
++CMrimProto::~CMrimProto(){Shutdown();if(m_hRetryAuthMenu)Menu_RemoveItem(m_hRetryAuthMenu);if(m_hCreateChatMenu)Menu_RemoveItem(m_hCreateChatMenu);if(m_hJoinChatMenu)Menu_RemoveItem(m_hJoinChatMenu);g_mrimXAccounts.erase(std::remove(g_mrimXAccounts.begin(),g_mrimXAccounts.end(),this),g_mrimXAccounts.end());}
+ void CMrimProto::OnModulesLoaded(){
++ GCREGISTER reg={};reg.pszModule=m_szModuleName;reg.ptszDispName=m_tszUserName;reg.iMaxText=4096;Chat_Register(&reg);
++ HookProtoEvent(ME_GC_EVENT,&CMrimProto::OnChatEvent);
++ CreateProtoService("/RetryAuth",&CMrimProto::OnRetryAuth);
++ CreateProtoService("/CreateChat",&CMrimProto::OnCreateChat);
++ CreateProtoService("/JoinChat",&CMrimProto::OnJoinChat);
++ HookProtoEvent(ME_CLIST_PREBUILDCONTACTMENU,&CMrimProto::OnPreBuildContactMenu);
++ if(!m_hRetryAuthMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Request authorization again");CMStringA service(FORMAT,"%s/RetryAuth",m_szModuleName);mi.pszService=service.GetBuffer();m_hRetryAuthMenu=Menu_AddContactMenuItem(&mi);}
++ if(!m_hCreateChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Create MRIM conference");CMStringA service(FORMAT,"%s/CreateChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hCreateChatMenu=Menu_AddContactMenuItem(&mi);}
++ if(!m_hJoinChatMenu){CMenuItem mi(&g_plugin);mi.flags=CMIF_UNICODE;mi.name.w=LPGENW("Join / refresh MRIM conference");CMStringA service(FORMAT,"%s/JoinChat",m_szModuleName);mi.pszService=service.GetBuffer();m_hJoinChatMenu=Menu_AddContactMenuItem(&mi);}
++
+  setAllContactStatuses(ID_STATUS_OFFLINE);
+  HookProtoEvent(ME_USERINFO_INITIALISE,&CMrimProto::OnUserInfoInit);
+  EnsureXStatusMenu();
+@@ -96,6 +106,7 @@
+  // Repair contacts imported by older builds as temporary/hidden. Only touch
+  // contacts belonging to this protocol, not the user's other accounts.
+  for(auto& c:AccContacts()){
++  if(getByte(c,"ChatRoom",0))continue;
+   {
+    if(getMStringA(c,"Email").IsEmpty()){
+     CMStringA oldEmail=getMStringA(c,"e-mail");
+@@ -445,6 +456,7 @@
+  // An offline transition does not necessarily trigger USER_STATUS per buddy.
+  // Clear this protocol's extra icons explicitly on disconnect.
+  for (auto &c : AccContacts()) {
++  if(getByte(c,"ChatRoom",0))continue;
+   setByte(c, "XStatusActive", 0);
+   ApplyXStatusIcon(c);
+  }
+@@ -454,7 +466,7 @@
+ uint32_t CMrimProto::ToMrimStatus(int s){if(s==ID_STATUS_INVISIBLE)return pmlmrim::INVISIBLE;if(s==ID_STATUS_AWAY||s==ID_STATUS_NA||s==ID_STATUS_DND)return pmlmrim::AWAY;return pmlmrim::ONLINE;}
+ int CMrimProto::ToMirandaStatus(uint32_t s){if(s==pmlmrim::ONLINE || s==4u)return ID_STATUS_ONLINE;if(s==pmlmrim::AWAY)return ID_STATUS_AWAY;if(s==pmlmrim::INVISIBLE)return ID_STATUS_INVISIBLE;return ID_STATUS_OFFLINE;}
+ INT_PTR CMrimProto::GetCaps(int t,MCONTACT){switch(t){case PFLAGNUM_1:return PF1_IM|PF1_FILE|PF1_AUTHREQ|PF1_BASICSEARCH|PF1_SEARCHBYEMAIL|PF1_ADDSEARCHRES|PF1_USERIDISEMAIL;case PFLAGNUM_2:return PF2_ONLINE|PF2_SHORTAWAY|PF2_LONGAWAY|PF2_INVISIBLE;case PFLAGNUM_3:return PF2_SHORTAWAY|PF2_LONGAWAY;case PFLAGNUM_4:return PF4_AVATARS;case PFLAG_UNIQUEIDTEXT:return (INT_PTR)TranslateT("Email");case PFLAG_MAXLENOFMESSAGE:return 4096;}return 0;}
+-MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email))return c;return 0;}
++MCONTACT CMrimProto::FindContact(const char* email){for(auto& c:AccContacts())if(!getByte(c,"ChatRoom",0) && (!mir_strcmpi(getMStringA(c,"Email"),email) || !mir_strcmpi(getMStringA(c,"e-mail"),email)))return c;return 0;}
+ MCONTACT CMrimProto::EnsureContact(const char* email){MCONTACT c=FindContact(email);if(c){
+   // A previously created temporary/hidden contact becomes a normal roster contact.
+   Contact::PutOnList(c);Contact::Hide(c,false);
+@@ -682,3 +694,91 @@
+  GetInfo(*contact,0);
+ }
+ 
++
++// Chat contacts are owned by Miranda's chat subsystem, not by the buddy importer.
++static void MrimChatEvent(SESSION_INFO* si,int type,const std::string& actor,const std::string& text,const std::string& own,bool log=true)
++{
++ if(!si)return;
++ auto uid=ptrW(mir_utf8decodeW(actor.c_str()));
++ auto message=ptrW(mir_utf8decodeW(text.c_str()));
++ GCEVENT e={};e.si=si;e.iType=type;e.pszUID.w=uid.get();e.pszNick.w=uid.get();e.pszText.w=message.get();
++ e.pszStatus.w=TranslateT("Members");e.bIsMe=!actor.empty()&&!mir_strcmpi(actor.c_str(),own.c_str());
++ e.dwFlags=log?GCEF_ADDTOLOG:GCEF_SILENT;e.time=(uint32_t)time(nullptr);Chat_Event(&e);
++}
++SESSION_INFO* CMrimProto::EnsureChat(const std::string& room,const std::string& title,bool request)
++{
++ if(!m_chatEnabled||!pmlmrim::isChatAddress(room))return nullptr;
++ auto id=ptrW(mir_utf8decodeW(room.c_str()));
++ auto name=ptrW(mir_utf8decodeW((title.empty()?room:title).c_str()));
++ auto si=Chat_Find(id.get(),m_szModuleName);
++ bool refresh=!si || si->wStatus==ID_STATUS_OFFLINE;
++ if(!si){si=Chat_NewSession(GCW_CHATROOM,m_szModuleName,id.get(),name.get());if(!si)return nullptr;Chat_AddGroup(si,TranslateT("Members"));Chat_Control(si,SESSION_INITDONE);}
++ else if(!title.empty())Chat_ChangeSessionName(si,name.get());
++ Chat_Control(si,SESSION_ONLINE);
++ if(refresh && request)SendPacket(pmlmrim::makeChatMembersRequest(++m_seq,room));
++ return si;
++}
++void CMrimProto::HandleChat(const pmlmrim::IncomingMessage& m)
++{
++ const auto& c=m.chat;auto si=EnsureChat(m.sender,c.name, !m.hasChat || (c.type!=pmlmrim::MC_MEMBERS && c.type!=pmlmrim::MC_INVITE && c.type!=pmlmrim::MC_DESTROYED && c.type!=pmlmrim::MC_DETACHED));if(!si)return;
++ const std::string own=getMStringA("Email").c_str();
++ auto member=[&](const std::string& who,bool add,bool log){if(who.empty())return;auto uid=ptrW(mir_utf8decodeW(who.c_str()));bool exists=false;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())if(!mir_wstrcmpi(u->pszUID,uid.get())){exists=true;break;}}if(add!=exists)MrimChatEvent(si,add?GC_EVENT_JOIN:GC_EVENT_PART,who,"",own,log);};
++ if(!m.hasChat){if(!m.text.empty())MrimChatEvent(si,GC_EVENT_MESSAGE,m.sender,m.text,own);return;}
++ switch(c.type){
++ case pmlmrim::MC_MESSAGE:
++  if(!c.actor.empty()&&!m.text.empty()&&mir_strcmpi(c.actor.c_str(),own.c_str())){member(c.actor,true,false);MrimChatEvent(si,GC_EVENT_MESSAGE,c.actor,m.text,own);}break;
++ case pmlmrim::MC_MEMBERS:{
++  std::vector<std::string> old;{mir_cslock l(si->csLock);for(auto &u:si->getUserList())old.push_back(T2Utf(u->pszUID).get());}
++  for(const auto& who:old){bool found=false;for(const auto& now:c.members)if(!mir_strcmpi(who.c_str(),now.c_str())){found=true;break;}if(!found)member(who,false,false);}
++  for(const auto& who:c.members)member(who,true,false);break;}
++ case pmlmrim::MC_ADD_MEMBERS:for(const auto& who:c.members)member(who,true,true);break;
++ case pmlmrim::MC_ATTACHED:member(c.actor,true,true);break;
++ case pmlmrim::MC_DETACHED:member(c.actor,false,true);if(!mir_strcmpi(c.actor.c_str(),own.c_str()))Chat_Control(si,SESSION_OFFLINE);break;
++ case pmlmrim::MC_DESTROYED:Chat_Control(si,SESSION_OFFLINE);break;
++ case pmlmrim::MC_INVITE:member(c.actor,true,false);Chat_Control(si,SESSION_OFFLINE);Chat_SetStatusbarText(si,TranslateT("Invitation received. Use Join / refresh MRIM conference in the contact menu."));Chat_Control(si,WINDOW_VISIBLE);break;
++ default:break;
++ }
++}
++int __cdecl CMrimProto::OnChatEvent(WPARAM,LPARAM lp)
++{
++ auto e=(GCHOOK*)lp;if(!e||!e->si||mir_strcmp(e->si->pszModule,m_szModuleName)||!m_chatEnabled||!m_online)return 0;
++ const std::string room=T2Utf(e->si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 0;
++ if(e->iType==GC_USER_MESSAGE && e->si->wStatus!=ID_STATUS_OFFLINE && e->ptszText && *e->ptszText){
++  try{const std::string text=T2Utf(e->ptszText).get();auto packet=pmlmrim::makeTextMessage(++m_seq,room,text,getByte("MessageEncoding",1)!=0);packet[4]=20;
++   if(SendPacket(packet)){const std::string own=getMStringA("Email").c_str();MrimChatEvent(e->si,GC_EVENT_MESSAGE,own,text,own);}
++   else Chat_SetStatusbarText(e->si,TranslateT("Network send failed"));
++  }catch(...){Chat_SetStatusbarText(e->si,TranslateT("Message encoding failed"));}
++ }
++ return 0;
++}
++int __cdecl CMrimProto::OnPreBuildContactMenu(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;bool buddy=c&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&!getByte(c,"ChatRoom",0)&&!pmlmrim::isChatAddress(getMStringA(c,"Email").c_str());
++ if(m_hRetryAuthMenu)Menu_ShowItem(m_hRetryAuthMenu,buddy&&m_online&&getByte(c,"Auth",0));
++ if(m_hCreateChatMenu)Menu_ShowItem(m_hCreateChatMenu,buddy&&m_online&&m_chatEnabled);
++ if(m_hJoinChatMenu)Menu_ShowItem(m_hJoinChatMenu,c&&m_online&&m_chatEnabled&&!mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)&&getByte(c,"ChatRoom",0));
++ return 0;
++}
++INT_PTR __cdecl CMrimProto::OnRetryAuth(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0)||!getByte(c,"Auth",0))return 1;
++ return AuthRequest(c,TranslateT("Please authorize me"));
++}
++INT_PTR __cdecl CMrimProto::OnCreateChat(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||getByte(c,"ChatRoom",0))return 1;
++ const std::string peer=getMStringA(c,"Email").c_str();if(peer.empty()||pmlmrim::isChatAddress(peer))return 1;
++ const std::string title=std::string("Conference: ")+peer;const uint32_t seq=++m_seq;
++ try{auto packet=pmlmrim::makeChatAttach(seq,"",title,{peer});{mir_cslock l(m_csPending);m_chatCreates[seq]=title;}if(SendPacket(packet))return 0;}catch(...){}
++ {mir_cslock l(m_csPending);m_chatCreates.erase(seq);}return 1;
++}
++
++INT_PTR __cdecl CMrimProto::OnJoinChat(WPARAM w,LPARAM)
++{
++ MCONTACT c=(MCONTACT)w;if(!c||!m_chatEnabled||!m_online||mir_strcmp(Proto_GetBaseAccountName(c),m_szModuleName)||!getByte(c,"ChatRoom",0))return 1;
++ auto si=Chat_Find(c,m_szModuleName);if(!si)return 1;const std::string room=T2Utf(si->ptszID).get();if(!pmlmrim::isChatAddress(room))return 1;
++ const uint32_t seq=++m_seq;
++ try{if(si->wStatus!=ID_STATUS_OFFLINE)return SendPacket(pmlmrim::makeChatMembersRequest(seq,room))?0:1;
++  auto packet=pmlmrim::makeChatAttach(seq,room,T2Utf(si->ptszName).get());{mir_cslock l(m_csPending);m_chatJoins[seq]=room;}if(SendPacket(packet))return 0;
++ }catch(...){} {mir_cslock l(m_csPending);m_chatJoins.erase(seq);}return 1;
++}
+--- a/x64/0.96.8/protocols/PMLMRIM/src/proto.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/proto.h
+@@ -49,6 +49,16 @@
+  struct PendingSearch { HANDLE handle; std::wstring email; DWORD started; };
+  std::map<uint32_t, PendingSearch> m_pendingSearches;
+ 
++ bool m_chatEnabled=false; // fixed at connection start
++ HGENMENU m_hRetryAuthMenu=nullptr, m_hCreateChatMenu=nullptr, m_hJoinChatMenu=nullptr;
++ SESSION_INFO* EnsureChat(const std::string&,const std::string& = {},bool request=true);
++ void HandleChat(const pmlmrim::IncomingMessage&);
++ int __cdecl OnChatEvent(WPARAM,LPARAM);
++ int __cdecl OnPreBuildContactMenu(WPARAM,LPARAM);
++ INT_PTR __cdecl OnRetryAuth(WPARAM,LPARAM);
++ INT_PTR __cdecl OnCreateChat(WPARAM,LPARAM);
++ INT_PTR __cdecl OnJoinChat(WPARAM,LPARAM);
++ std::map<uint32_t,std::string> m_chatCreates, m_chatJoins;
+  HGENMENU m_hXStatusMenu = nullptr;
+  std::wstring m_xStatusMenuLabel;
+  void EnsureXStatusMenu();
+--- a/x64/0.96.8/protocols/PMLMRIM/src/resource.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/resource.h
+@@ -13,3 +13,5 @@
+ #define IDC_AVATAR_PORT 117
+ 
+ #define IDC_MESSAGE_ENCODING 118
++
++#define IDC_ENABLE_CONFERENCES 119
+--- a/x64/0.96.8/protocols/PMLMRIM/src/server.cpp
++++ b/x64/0.96.8/protocols/PMLMRIM/src/server.cpp
+@@ -44,13 +44,15 @@
+   extended ? 4u : ToMrimStatus(m_iDesiredStatus),
+   extended ? uri.c_str() : "",
+   extended ? pmlmrim::utf8ToMrimText(title.c_str()) : std::string(),
+-  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string()));return;}
++  extended ? pmlmrim::utf8ToMrimText(message.c_str()) : std::string(),m_chatEnabled?20:15));return;}
+  if(p.command==pmlmrim::LOGIN_ACK){m_online=true;int old=m_iStatus;m_iStatus=m_iDesiredStatus;ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);return;}
+  if(p.command==pmlmrim::LOGIN_REJ){debugLogA("MRIM login rejected: %s",pmlmrim::parseLoginRejection(p).c_str());ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_WRONGPASSWORD);m_stop=true;return;}
+  if(p.command==pmlmrim::CONTACT_LIST2 || p.command==pmlmrim::CONTACT_LIST_ACK){
+   auto contacts=pmlmrim::parseRoster(p);unsigned count=0;debugLogA("MRIM roster: parsed=%u body=%u command=0x%04X",(unsigned)contacts.size(),(unsigned)p.body.size(),p.command);
+   for(const auto& entry:contacts){
++   if(m_chatEnabled && pmlmrim::isChatAddress(entry.email)){if(!(entry.flags&1u))EnsureChat(entry.email,entry.nickname);continue;}
+    MCONTACT c=EnsureContact(entry.email.c_str());if(!c)continue;
++   if(entry.hasServerFlags)setByte(c,"Auth",(entry.serverFlags&1u)?1:0);
+    // Server roster contacts are permanent; older versions created hidden/temporary contacts.
+    Contact::PutOnList(c);
+    Contact::Hide(c,false);
+@@ -165,9 +167,14 @@
+   ProtoBroadcastAsync(c,ACKTYPE_GETINFO,ACKRESULT_SUCCESS,(HANDLE)1,0);
+   return;
+  }
+- if(p.command==pmlmrim::ADD_CONTACT_ACK){debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
++ if(p.command==pmlmrim::ADD_CONTACT_ACK){
++  std::string title,join;{mir_cslock l(m_csPending);auto it=m_chatCreates.find(p.sequence);if(it!=m_chatCreates.end()){title=it->second;m_chatCreates.erase(it);}auto j=m_chatJoins.find(p.sequence);if(j!=m_chatJoins.end()){join=j->second;m_chatJoins.erase(j);}}
++  if(!join.empty()&&p.body.size()>=8&&p.body[0]==0&&p.body[1]==0&&p.body[2]==0&&p.body[3]==0){EnsureChat(join);}
++  if(!title.empty()){auto room=pmlmrim::parseChatAddAck(p);if(!room.empty())EnsureChat(room,title);else debugLogA("MRIM conference creation rejected seq=%u",p.sequence);}
++  debugLogA("MRIM ADD_CONTACT_ACK seq=%u",p.sequence);return;}
+  if(p.command==pmlmrim::USER_STATUS){
+   const auto s=pmlmrim::parseStatusUpdate(p);
++  if(m_chatEnabled && pmlmrim::isChatAddress(s.email))return;
+   auto c=EnsureContact(s.email.c_str());
+   if(c){
+    setWord(c,"Status",ToMirandaStatus(s.status));
+@@ -242,6 +249,10 @@
+  }
+  if(p.command==pmlmrim::MESSAGE_ACK){
+   auto m=pmlmrim::parseIncomingMessage(p);
++  if(m.hasChat || (m_chatEnabled && pmlmrim::isChatAddress(m.sender))){
++   if(m_chatEnabled && pmlmrim::isChatAddress(m.sender))HandleChat(m);
++   if(!(m.flags&4u))SendPacket(pmlmrim::makeMessageReceived(++m_seq,m.id,m.sender,p.minor>=20));return;
++  }
+   debugLogA("MRIM incoming: id=%u flags=0x%08X sender=%s textBytes=%u rtfBytes=%u utf8Bytes=%u",m.id,m.flags,m.sender.c_str(),(unsigned)m.rawTextBytes,(unsigned)m.rawRtfBytes,(unsigned)m.text.size());
+   // MRIM NOTIFY (0x400) is typing activity, never a chat message.
+   if(m.flags&0x400u){
+@@ -303,13 +314,14 @@
+  }
+ }
+ void CMrimProto::ServerThread(void*){
++ m_chatEnabled=getByte("EnableConferences",0)!=0;
+  T2Utf host(m_server);int port=m_port;if(port<1||port>65535)port=2042;
+  HNETLIBCONN conn=Netlib_OpenConnection(m_hNetlibUser,host,port,20);
+  if(!conn){debugLogA("MRIM connect failed: %s:%d",host.get(),port);ProtoBroadcastAck(0,ACKTYPE_LOGIN,ACKRESULT_FAILED,nullptr,LOGINERR_NONETWORK);}
+  else{
+  {mir_cslock l(m_csSend);m_hConn=conn;}
+  try{
+- SendPacket(pmlmrim::makeHello(++m_seq));
++ SendPacket(pmlmrim::makeHello(++m_seq,m_chatEnabled?20:15));
+  pmlmrim::Bytes pending;time_t lastPing=time(nullptr);
+  while(!m_stop){
+  NETLIBSELECT sel={};sel.dwTimeout=1000;sel.hReadConns[0]=conn;
+@@ -349,12 +361,12 @@
+   { mir_cslock lock(m_csPending);
+     for (const auto& item : m_pendingSearches) interrupted.push_back(item.second.handle);
+     m_pendingSearches.clear();
+-    m_pendingProfiles.clear();
++    m_pendingProfiles.clear();m_chatCreates.clear();m_chatJoins.clear();
+   }
+   for (HANDLE handle : interrupted)
+    ProtoBroadcastAck(0,ACKTYPE_SEARCH,ACKRESULT_FAILED,handle,0);
+  }
+- m_online=false;int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
+- for (auto &c : AccContacts()) { setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
++ m_online=false;Chat_Control(m_szModuleName,SESSION_OFFLINE);int old=m_iStatus;m_iStatus=m_iDesiredStatus=ID_STATUS_OFFLINE;setAllContactStatuses(ID_STATUS_OFFLINE);
++ for (auto &c : AccContacts()) { if(getByte(c,"ChatRoom",0))continue;setByte(c, "XStatusActive", 0); ApplyXStatusIcon(c); }
+  if(old!=ID_STATUS_OFFLINE)ProtoBroadcastAck(0,ACKTYPE_STATUS,ACKRESULT_SUCCESS,(HANDLE)old,m_iStatus);
+ }
+--- a/x64/0.96.8/protocols/PMLMRIM/src/stdafx.h
++++ b/x64/0.96.8/protocols/PMLMRIM/src/stdafx.h
+@@ -19,6 +19,8 @@
+ #include <m_avatars.h>
+ #include <m_skin.h>
+ #include <m_utils.h>
++#include <m_chat.h>
++#include <m_chat_int.h>
+ #include "resource.h"
+ #include "version.h"
+ #include "mrim_wire.h"
+--- /dev/null
++++ b/x64/0.96.8/protocols/PMLMRIM/tests/chat_codec_test.cpp
+@@ -0,0 +1,17 @@
++#include "mrim_session.h"
++#include <cassert>
++#include <iostream>
++using namespace pmlmrim;
++static std::string raw(const Bytes& b){return std::string(b.begin(),b.end());}
++int main(){
++ assert(isChatAddress("123@CHAT.AGENT"));assert(!isChatAddress("@chat.agent"));assert(!isChatAddress("x@chat.agent.example"));
++ Bytes b;put32(b,MC_MEMBERS);putString(b,std::string("\x22\x04\x35\x04\x41\x04\x42\x04",8));Bytes list;put32(list,2);putString(list,"a@example.org");putString(list,"b@example.org");putString(b,raw(list));putString(b,"a@example.org");auto c=parseMultiChat(raw(b));assert(c.name==u8"Тест"&&c.members.size()==2&&c.owner=="a@example.org");
++ b.resize(12);bool bad=false;try{parseMultiChat(raw(b));}catch(...){bad=true;}assert(bad);
++ Packet p;auto msg=makeChatMembersRequest(5,"123@chat.agent");assert(decodeOne(msg,p)&&p.minor==20&&p.command==MESSAGE&&p.body[2]==0x40&&p.body.back()==0);
++ Packet in;in.command=MESSAGE_ACK;in.minor=20;put32(in.body,1);put32(in.body,MULTICHAT_FLAG|0x00100000);putString(in.body,"123@chat.agent");putString(in.body,std::string("h\0i\0",4));putString(in.body,"");Bytes d;put32(d,MC_MESSAGE);putString(d,std::string("R\0",2));putString(d,"a@example.org");putString(in.body,raw(d));auto m=parseIncomingMessage(in);assert(m.hasChat&&m.text=="hi"&&m.chat.actor=="a@example.org");
++ auto login=makeLogin(1,"a@example.org","password");assert(decodeOne(login,p)&&p.minor==15);login=makeLogin(1,"a@example.org","password",ONLINE,"","","",20);assert(decodeOne(login,p)&&p.minor==20);
++ auto create=makeChatAttach(2,"","Test",{"a@example.org"});assert(decodeOne(create,p)&&p.command==ADD_CONTACT&&p.minor==20);
++ assert(decodeAuthReason("AgAAAAEAAABhBAAAAGgAaQA=",true)=="hi");assert(decodeAuthReason("Please authorize me",true)=="Please authorize me");
++ Packet roster;roster.command=CONTACT_LIST2;put32(roster.body,0);put32(roster.body,0);putString(roster.body,"us");putString(roster.body,"uussuus");put32(roster.body,0);put32(roster.body,0);putString(roster.body,"x@example.org");putString(roster.body,"X");put32(roster.body,1);put32(roster.body,1);putString(roster.body,"");auto r=parseRoster(roster);assert(r.size()==1&&r[0].hasServerFlags&&r[0].serverFlags==1);
++ std::cout<<"MRIM chat, roster and authorization codec tests passed\n";
++}

@@ -7,6 +7,7 @@
 class CMrimAccountDlg : public CProtoDlgBase<CMrimProto> {
  CCtrlEdit email, password, server, port, avatarServer, avatarPort;
  CCtrlCombo messageEncoding;
+ CCtrlCheck enableConferences;
  CMrimProto* m_account;
 
 protected:
@@ -15,6 +16,7 @@ protected:
   messageEncoding.AddString(L"UTF-16LE (recommended)", 1);
   messageEncoding.AddString(L"Windows-1251 (legacy)", 0);
   // Ensure that a new account defaults to Unicode, but keep saved selection.
+  CheckDlgButton(GetHwnd(),IDC_ENABLE_CONFERENCES,m_account->getByte("EnableConferences",0)?BST_CHECKED:BST_UNCHECKED);
   messageEncoding.SelectData(m_account->getByte("MessageEncoding", 1) == 0 ? 0 : 1);
   return true;
  }
@@ -23,6 +25,7 @@ protected:
   if (!CProtoDlgBase<CMrimProto>::OnApply()) return false;
   const LPARAM mode = messageEncoding.GetCurData();
   if (mode != 0 && mode != 1) return false;
+  m_account->setByte("EnableConferences",IsDlgButtonChecked(GetHwnd(),IDC_ENABLE_CONFERENCES)==BST_CHECKED?1:0);
   m_account->setByte("MessageEncoding", static_cast<BYTE>(mode));
   return true;
  }
@@ -32,7 +35,7 @@ public:
   email(this, IDC_EMAIL), password(this, IDC_PASSWORD),
   server(this, IDC_SERVER), port(this, IDC_PORT),
   avatarServer(this, IDC_AVATAR_SERVER), avatarPort(this, IDC_AVATAR_PORT),
-  messageEncoding(this, IDC_MESSAGE_ENCODING), m_account(p) {
+  messageEncoding(this, IDC_MESSAGE_ENCODING), enableConferences(this, IDC_ENABLE_CONFERENCES), m_account(p) {
   CreateLink(email, "Email", L"");
   CreateLink(password, "Password", L"");
   CreateLink(server, p->m_server);

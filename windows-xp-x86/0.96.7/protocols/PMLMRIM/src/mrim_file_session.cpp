@@ -21,10 +21,10 @@ void serveFileRequests(const ReadBytes& socketRead,const WriteBytes& socketWrite
  ensureUnique(files);
  if(!openSource) throw std::invalid_argument("missing source opener");
  sendCommand(socketWrite,makeFileHello(senderEmail),cancelled);
- if(!matchesFileHello(receiveCommand(socketRead),recipientEmail))
+ if(!matchesFileHello(receiveCommand(socketRead,1024,cancelled),recipientEmail))
   throw std::runtime_error("MRIM file hello mismatch");
  for(size_t i=0;i<files.size();++i){
-  if(!matchesFileGet(receiveCommand(socketRead),files[i].name))
+  if(!matchesFileGet(receiveCommand(socketRead,1024,cancelled),files[i].name))
    throw std::runtime_error("unexpected MRIM file request");
   auto source=openSource(files[i]);
   if(!source) throw std::runtime_error("MRIM source could not be opened");
@@ -38,7 +38,7 @@ void requestFiles(const ReadBytes& socketRead,const WriteBytes& socketWrite,
  const OpenWrite& openDestination,const ItemProgress& onProgress,const IsCancelled& cancelled){
  ensureUnique(files);
  if(!openDestination) throw std::invalid_argument("missing destination opener");
- if(!matchesFileHello(receiveCommand(socketRead),senderEmail))
+ if(!matchesFileHello(receiveCommand(socketRead,1024,cancelled),senderEmail))
   throw std::runtime_error("MRIM sender hello mismatch");
  sendCommand(socketWrite,makeFileHello(recipientEmail),cancelled);
  for(size_t i=0;i<files.size();++i){

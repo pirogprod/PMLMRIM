@@ -19,6 +19,8 @@
 #include <m_avatars.h>
 #include <m_skin.h>
 #include <m_utils.h>
+#include <m_chat.h>
+#include <m_chat_int.h>
 #include "resource.h"
 #include "version.h"
 #include "mrim_wire.h"

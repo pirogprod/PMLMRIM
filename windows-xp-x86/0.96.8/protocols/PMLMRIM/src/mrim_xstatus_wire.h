@@ -12,7 +12,7 @@ inline void str(Bytes& b,const std::string& s){if(s.size()>1048576)throw std::le
 inline uint32_t read32(const Bytes& b,size_t& p){if(p>b.size()||b.size()-p<4)throw std::runtime_error("truncated u32");uint32_t v=uint32_t(b[p])|(uint32_t(b[p+1])<<8)|(uint32_t(b[p+2])<<16)|(uint32_t(b[p+3])<<24);p+=4;return v;}
 inline std::string readstr(const Bytes& b,size_t& p){uint32_t n=read32(b,p);if(n>1048576||p>b.size()||n>b.size()-p)throw std::runtime_error("invalid string");std::string s(b.begin()+p,b.begin()+p+n);p+=n;return s;}
 // Strings are pre-encoded according to negotiated capabilities. PMLMRIM
-// currently sends CP1251 title/description (no UTF16CAPABLE negotiation).
+// sends CP1251 in legacy mode and UTF-16LE in opt-in MRIM 1.20 mode.
 inline Bytes makeChangeBody(const State& s){Bytes b;u32(b,s.status);str(b,s.uri);str(b,s.title);str(b,s.description);Bytes featureBytes;u32(featureBytes,s.features);u32(b,4);b.insert(b.end(),featureBytes.begin(),featureBytes.end());return b;}
 // Wrap the extended body into a standard 44-byte MRIM packet with caller-selected
 // protocol version. The caller must only use this with negotiated 1.15+ peers.
